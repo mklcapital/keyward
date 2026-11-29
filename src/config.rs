@@ -73,3 +73,31 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_provider_key_fails_closed() {
+        // Two `provider` keys must not silently keep the second value. A
+        // last-wins parse would rotate an AWS target with the Backblaze client.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+provider = "b2"
+vault = "Personal"
+item = "svc"
+management_item = "mgmt"
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "got: {msg}");
+        assert!(msg.contains("duplicate"), "got: {msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}
