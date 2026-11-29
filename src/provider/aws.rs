@@ -990,4 +990,62 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn iam_user_shell_metacharacters_stay_one_signed_field() {
+        // `! ' ( ) [ ] ` ^ |` are not SigV4-unreserved. Leaving any of them
+        // raw would sign a different body than the one IAM receives, and a
+        // raw quote or bracket can split a hand-built form body.
+        let user = "svc!'()[]`^|root";
+        let mut cred = mgmt();
+        cred.extra.insert("iam_user".into(), user.into());
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, IAM_ENDPOINT);
+        let body = "Action=ListAccessKeys&UserName=svc%21%27%28%29%5B%5D%60%5E%7Croot&Version=2010-05-08";
+        assert_eq!(req.body, body);
+        assert_eq!(req.body.matches("Action=").count(), 1);
+        assert_eq!(req.body.matches("UserName=").count(), 1);
+        assert_eq!(req.body.matches("Version=").count(), 1);
+        for raw in ['!', '\'', '(', ')', '[', ']', '`', '^', '|'] {
+            assert!(!req.body.contains(raw), "raw {raw:?} survived in {}", req.body);
+        }
+        assert!(!req.body.contains(user));
+        assert!(!req.body.contains("%21%27%28%29%5b"), "hex must stay uppercase");
+
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let expected = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            "AKIAEXAMPLEMGMT",
+            "wJalrXUtnFEMI/EXAMPLEKEY",
+            None,
+            body,
+            now,
+        )
+        .unwrap();
+        let auth = req.headers.iter().find(|(k, _)| k == "authorization").unwrap();
+        let expected_auth = expected.iter().find(|(k, _)| k == "authorization").unwrap();
+        assert_eq!(auth.1, expected_auth.1);
+        let host = req.headers.iter().find(|(k, _)| k == "host").unwrap();
+        assert_eq!(host.1, "iam.amazonaws.com");
+        let date = req.headers.iter().find(|(k, _)| k == "x-amz-date").unwrap();
+        assert_eq!(date.1, "20260707T120000Z");
+        assert!(!req.body.contains("wJalr"));
+        assert!(!req.body.contains("EXAMPLEKEY"));
+        for (_, value) in &req.headers {
+            assert!(!value.contains("wJalr"), "signing secret leaked into a header: {value}");
+            assert!(!value.contains("EXAMPLEKEY"), "signing secret leaked into a header: {value}");
+            assert!(!value.contains(user), "raw IAM user leaked into a header: {value}");
+        }
+    }
 }
