@@ -328,4 +328,35 @@ mod tests {
         let back: RecreationRecipe = env.open_json(&kp).unwrap();
         assert_eq!(back, recipe);
     }
+
+    #[test]
+    fn swapped_scheme_does_not_open() {
+        // The scheme tag is the only check that stops age::decrypt from opening
+        // a valid X25519 ciphertext under the passphrase path (and the reverse).
+        // Flipping it must fail closed and must not return the plaintext.
+        let kp = KeyPair::generate();
+        let marker = b"PLAINTEXT-MARKER-scheme-swap";
+        let mut env = Envelope::seal("db/meta", &kp, marker).unwrap();
+        let intact = env.clone();
+        assert_eq!(intact.open(&kp).unwrap(), marker);
+        assert!(!env.ciphertext_b64.contains("PLAINTEXT-MARKER"));
+        assert_eq!(env.label, "db/meta");
+        assert_eq!(env.scheme, Scheme::AgeX25519);
+
+        env.scheme = Scheme::AgeScrypt;
+        let ident_err = env.open(&kp).unwrap_err();
+        let ident_msg = format!("{ident_err:#}");
+        assert!(ident_msg.contains("passphrase"), "got: {ident_msg}");
+        assert!(!ident_msg.contains("PLAINTEXT-MARKER"), "got: {ident_msg}");
+        let pass_err = env.open_with_passphrase("correct horse").unwrap_err();
+        let pass_msg = format!("{pass_err:#}");
+        assert!(
+            pass_msg.contains("wrong passphrase") || pass_msg.contains("tampered"),
+            "got: {pass_msg}"
+        );
+        assert!(!pass_msg.contains("PLAINTEXT-MARKER"), "got: {pass_msg}");
+        assert!(!pass_msg.contains("AGE-SECRET-KEY"), "got: {pass_msg}");
+        assert_eq!(env.ciphertext_b64, intact.ciphertext_b64);
+        assert_eq!(intact.open(&kp).unwrap(), marker);
+    }
 }

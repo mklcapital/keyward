@@ -577,4 +577,44 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn joined_api_errors_do_not_echo_the_token() {
+        // Two logical errors are one summary joined with "; ". A token sitting
+        // in result.value must not be dumped just because success is false.
+        let leaked = "RAW-JOINED-ERRORS-TOKEN";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": false,
+                "errors": [
+                    { "code": 1000, "message": "nope" },
+                    { "code": 1001, "message": "still nope" }
+                ],
+                "result": { "id": "tok-new", "value": leaked, "name": "FROM-RESPONSE" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw-joined", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("[1000] nope; [1001] still nope"), "got: {msg}");
+        assert!(!msg.contains("HTTP 200"), "got: {msg}");
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(leaked);
+        for secret in [leaked, digest.as_str(), "tok-new", "FROM-RESPONSE", "mgmt-token-value"] {
+            assert!(!msg.contains(secret), "{secret} leaked into: {msg}");
+        }
+
+        let seen = prov.transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.as_ref().expect("create body");
+        assert_eq!(body["name"], "kw-joined");
+        let dumped = body.to_string();
+        assert!(!dumped.contains(leaked));
+        assert!(!dumped.contains(&digest));
+        assert!(!req.url.contains(leaked));
+    }
 }
