@@ -235,6 +235,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use rand::SeedableRng;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -414,6 +415,99 @@ mod tests {
         let after = State::load(&path).unwrap();
         assert!(after.last_run.contains_key("t"));
         assert!(after.next_run["t"] > Utc::now() + chrono::Duration::days(29));
+    }
+
+    fn target_with_item(name: &str, item: &str, schedule: Option<Schedule>) -> Target {
+        Target {
+            name: name.into(),
+            provider: "backblaze".into(),
+            vault: "v".into(),
+            item: item.into(),
+            field_key_id: "keyID".into(),
+            field_secret: "applicationKey".into(),
+            management_item: "m".into(),
+            mgmt_field_key_id: "keyID".into(),
+            mgmt_field_secret: "applicationKey".into(),
+            key_name_prefix: "kw".into(),
+            schedule,
+            recipe_recipient: None,
+            console_url: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_names_share_the_first_schedules_next_run() {
+        // The state map is keyed only by name. A second target with that name
+        // must not get its own slot, and it must not replace the first interval.
+        let cfg = Config {
+            target: vec![
+                target_with_item("dup", "first-item", Some(sched("1d", "0s"))),
+                target_with_item("dup", "second-item", Some(sched("30d", "0s"))),
+            ],
+        };
+        let mut state = State::default();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let now = Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let plan = plan(&cfg, &mut state, now, &mut rng);
+
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].target, "dup");
+        assert_eq!(plan[1].target, "dup");
+        assert!(plan[0].freshly_scheduled);
+        assert!(!plan[1].freshly_scheduled, "the second name is not a new slot");
+        let first = now + chrono::Duration::days(1);
+        assert_eq!(plan[0].next_run, first);
+        assert_eq!(plan[1].next_run, first, "30d must not replace the first interval");
+        assert_eq!(state.next_run.len(), 1);
+        assert_eq!(state.next_run["dup"], first);
+        assert!(state.last_run.is_empty());
+    }
+
+    struct ItemHook {
+        items: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RotateHook for ItemHook {
+        async fn fire(&self, target: &Target) -> Result<()> {
+            self.items.lock().unwrap().push(target.item.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_fire_the_last_target_on_its_interval() {
+        // plan() keeps the first interval, but the run loop's name map keeps the
+        // last target. One due name fires that last target and reschedules on
+        // its interval, not the first target's.
+        let cfg = Config {
+            target: vec![
+                target_with_item("dup", "first-item", Some(sched("1d", "0s"))),
+                target_with_item("dup", "second-item", Some(sched("30d", "0s"))),
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        let mut state = State::default();
+        state
+            .next_run
+            .insert("dup".into(), Utc::now() - chrono::Duration::seconds(5));
+        state.save(&path).unwrap();
+
+        let items = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = ItemHook { items: items.clone() };
+        let n = run(&cfg, &path, &hook, Some(1)).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&*items.lock().unwrap(), &vec!["second-item".to_string()]);
+
+        let after = State::load(&path).unwrap();
+        assert_eq!(after.last_run.len(), 1);
+        assert!(after.last_run.contains_key("dup"));
+        assert!(
+            after.next_run["dup"] > Utc::now() + chrono::Duration::days(29),
+            "reschedule must use the last target's 30d interval, got {}",
+            after.next_run["dup"]
+        );
     }
 
     #[tokio::test]
