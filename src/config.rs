@@ -73,3 +73,33 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_without_interval_does_not_load() {
+        // `jitter` has a default. `interval` does not: a schedule block that
+        // omits it must fail closed, and the file must stay untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        let body = "\
+[[target]]
+name = \"b2-service\"
+provider = \"backblaze\"
+vault = \"Personal\"
+item = \"B2 Service Key\"
+management_item = \"B2 Key Manager\"
+
+[target.schedule]
+jitter = \"36h\"
+";
+        std::fs::write(&path, body).unwrap();
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("interval"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+}
