@@ -577,4 +577,46 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn null_policy_element_is_copied_not_replaced_by_read_only() {
+        // A non-empty policy array is preserved verbatim, even when its only
+        // element is JSON null. Falling back here would swap the caller's
+        // scope for the read-only permission group; dropping the null would
+        // mint with an empty policy list the caller did not ask for.
+        let raw = "raw-token-secret";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            envelope(json!({ "id": "tok-new", "value": raw, "name": "FROM-RESPONSE" })),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let like = KeyInfo {
+            key_id: "tok-old".into(),
+            name: Some("OLD-ADMIN-TOKEN".into()),
+            capabilities: vec!["[null]".into()],
+            bucket_id: None,
+        };
+        let cred = prov.create_key(&mgmt(), "kw-null-policy", Some(&like)).await.unwrap();
+        assert_eq!(cred.key_id, "tok-new");
+        assert_eq!(cred.secret, Cloudflare::<ReqwestTransport>::derive_secret_access_key(raw));
+        assert_ne!(cred.secret, raw);
+        assert_eq!(cred.extra.get("policies").map(String::as_str), Some("[null]"));
+        assert_eq!(cred.extra.get("account_id").map(String::as_str), Some("acct-123"));
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"), "url {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.expect("create body");
+        assert_eq!(body["name"], "kw-null-policy");
+        assert_eq!(body["policies"], json!([null]));
+        let rendered = body.to_string();
+        assert!(!rendered.contains(R2_READ_PERMISSION_GROUP), "fell back to read-only: {rendered}");
+        assert!(!rendered.contains("com.cloudflare.edge.r2.bucket"));
+        assert!(!rendered.contains(raw));
+        assert!(!rendered.contains("mgmt-token-value"));
+        assert!(!rendered.contains("FROM-RESPONSE"));
+        assert!(!rendered.contains("OLD-ADMIN-TOKEN"));
+        assert!(!rendered.contains(&cred.secret));
+    }
 }
