@@ -990,4 +990,112 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn three_keys_with_two_active_delete_only_the_inactive() {
+        // Over the 2-key cap, but two of the three keys are live. Make-room
+        // must delete the inactive key even though an older Active key is
+        // listed first, and must still mint. Refusing here would stick the
+        // user; deleting the old Active key would cut a live credential.
+        let secret = "THREE-KEY-SECRET-ONCE/only==";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                &list_keys_xml(&[
+                    ("AKIAACTIVEOLD", "Active", "2019-01-01T00:00:00Z"),
+                    ("AKIASTALE", "Inactive", "2024-06-01T00:00:00Z"),
+                    ("AKIAACTIVENEW", "Active", "2026-06-01T00:00:00Z"),
+                ]),
+            ),
+            FakeTransport::ok(200, ""),
+            FakeTransport::ok(200, &create_key_xml("AKIANEW", secret)),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let cred = prov.create_key(&mgmt(), "kw-not-a-field", None).await.unwrap();
+        assert_eq!(cred.key_id, "AKIANEW");
+        assert_eq!(cred.secret, secret);
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 3, "list, delete the inactive key, create");
+        assert_eq!(
+            seen[0].body,
+            "Action=ListAccessKeys&UserName=svc-backups&Version=2010-05-08"
+        );
+        assert_eq!(
+            seen[1].body,
+            "Action=DeleteAccessKey&UserName=svc-backups&AccessKeyId=AKIASTALE&Version=2010-05-08"
+        );
+        assert_eq!(
+            seen[2].body,
+            "Action=CreateAccessKey&UserName=svc-backups&Version=2010-05-08"
+        );
+        let signing = "wJalrXUtnFEMI/EXAMPLEKEY";
+        for req in &seen {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.url, IAM_ENDPOINT);
+            assert!(!req.body.contains(secret), "new secret leaked into {}", req.body);
+            assert!(!req.body.contains(signing), "signing secret leaked into {}", req.body);
+            assert!(!req.body.contains("kw-not-a-field"));
+            assert!(!req.body.contains("AKIAACTIVEOLD"));
+            assert!(!req.body.contains("AKIAACTIVENEW"));
+            assert_eq!(req.body.matches("Action=").count(), 1);
+            assert_eq!(req.body.matches("UserName=").count(), 1);
+            let auth = req.headers.iter().find(|(k, _)| k == "authorization").unwrap().1.as_str();
+            assert!(auth.contains("Credential=AKIAEXAMPLEMGMT/"), "signed by the new key: {auth}");
+            for (_name, value) in &req.headers {
+                assert!(!value.contains(secret), "secret in header {value}");
+                assert!(!value.contains(signing), "signing secret in header {value}");
+            }
+        }
+        assert_eq!(seen.iter().filter(|r| r.body.contains("DeleteAccessKey")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_create_date_wins_over_a_later_decoy() {
+        // A second <CreateDate> must not retarget make-room. The first date
+        // on AKIAKEEP is 2026, so the older inactive AKIAVICTIM (2020) is the
+        // victim. Using the decoy 2019 date would delete AKIAKEEP instead.
+        let secret = "DATE-SECRET-ONCE/only==";
+        let xml = "\
+<ListAccessKeysResponse><ListAccessKeysResult><AccessKeyMetadata>\
+<member><UserName>admin</UserName><AccessKeyId>AKIAKEEP</AccessKeyId>\
+<Status>Inactive</Status><CreateDate>2026-06-01T00:00:00Z</CreateDate>\
+<CreateDate>2019-01-01T00:00:00Z</CreateDate></member>\
+<member><UserName>root</UserName><AccessKeyId>AKIAVICTIM</AccessKeyId>\
+<Status>Inactive</Status><CreateDate>2020-01-01T00:00:00Z</CreateDate></member>\
+<member><AccessKeyId>AKIAACTIVE</AccessKeyId><Status>Active</Status>\
+<CreateDate>2018-01-01T00:00:00Z</CreateDate></member>\
+</AccessKeyMetadata></ListAccessKeysResult></ListAccessKeysResponse>";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, xml),
+            FakeTransport::ok(200, ""),
+            FakeTransport::ok(200, &create_key_xml("AKIANEW", secret)),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let cred = prov.create_key(&mgmt(), "kw-not-a-field", None).await.unwrap();
+        assert_eq!(cred.secret, secret);
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[1].body,
+            "Action=DeleteAccessKey&UserName=svc-backups&AccessKeyId=AKIAVICTIM&Version=2010-05-08"
+        );
+        assert!(!seen[1].body.contains("AKIAKEEP"));
+        assert!(!seen[1].body.contains("AKIAACTIVE"));
+        assert!(!seen[1].body.contains("UserName=admin"));
+        assert!(!seen[1].body.contains("UserName=root"));
+        let signing = "wJalrXUtnFEMI/EXAMPLEKEY";
+        for req in &seen {
+            assert!(!req.body.contains(secret));
+            assert!(!req.body.contains(signing));
+            assert!(!req.body.contains("kw-not-a-field"));
+            assert!(!req.body.contains("2019-01-01"));
+            for (_name, value) in &req.headers {
+                assert!(!value.contains(secret));
+                assert!(!value.contains(signing));
+            }
+        }
+        assert_eq!(seen.iter().filter(|r| r.body.contains("DeleteAccessKey")).count(), 1);
+    }
 }

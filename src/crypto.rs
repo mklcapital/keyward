@@ -328,4 +328,31 @@ mod tests {
         let back: RecreationRecipe = env.open_json(&kp).unwrap();
         assert_eq!(back, recipe);
     }
+
+    #[test]
+    fn unpadded_base64_fails_closed() {
+        // A truncated or padding-stripped ciphertext must not decrypt, and the
+        // error must not echo the plaintext or the identity.
+        let kp = KeyPair::generate();
+        let marker = b"PLAINTEXT-MARKER-unpadded";
+        let env = Envelope::seal("db/meta", &kp, marker).unwrap();
+        // Age ciphertext length varies, so the base64 is not always padded.
+        // Drop any pad, then one more character if the remainder is still a
+        // multiple of 4, so STANDARD decode always sees a truncated string.
+        let mut broken = env.ciphertext_b64.trim_end_matches('=').to_string();
+        if broken.len() % 4 == 0 {
+            broken.pop();
+        }
+        assert_ne!(broken.len() % 4, 0);
+        let mut stripped = env.clone();
+        stripped.ciphertext_b64 = broken;
+        assert_ne!(stripped.ciphertext_b64, env.ciphertext_b64);
+        let err = stripped.open(&kp).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("base64"), "got: {msg}");
+        assert!(!msg.contains("PLAINTEXT-MARKER-unpadded"), "got: {msg}");
+        assert!(!msg.contains("AGE-SECRET-KEY"), "got: {msg}");
+        assert_eq!(env.label, "db/meta");
+        assert_eq!(env.open(&kp).unwrap(), marker);
+    }
 }
