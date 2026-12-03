@@ -990,4 +990,94 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn spaced_access_key_id_is_deleted_verbatim() {
+        // The id is whatever sits between the tags, including surrounding
+        // spaces. Trimming would target a different key (or none).
+        let secret = "SPACED-ID-SECRET-ONCE/only==";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                &list_keys_xml(&[
+                    ("AKIAACTIVE", "Active", "2026-06-01T00:00:00Z"),
+                    (" AKIASTALE ", "Inactive", "2020-01-01T00:00:00Z"),
+                ]),
+            ),
+            FakeTransport::ok(200, ""),
+            FakeTransport::ok(200, &create_key_xml("AKIANEW", secret)),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let cred = prov.create_key(&mgmt(), "kw-not-a-field", None).await.unwrap();
+        assert_eq!(cred.key_id, "AKIANEW");
+        assert_eq!(cred.secret, secret);
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 3, "list, delete, create");
+        assert_eq!(seen.iter().filter(|r| r.body.contains("Action=DeleteAccessKey")).count(), 1);
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[2].body.contains("Action=CreateAccessKey"));
+
+        let delete = &seen[1];
+        assert_eq!(delete.body.matches("Action=").count(), 1);
+        assert_eq!(delete.body.matches("UserName=").count(), 1);
+        assert!(delete.body.contains("UserName=svc-backups"));
+        assert!(delete.body.contains("Version=2010-05-08"));
+        assert!(delete.body.contains("AccessKeyId=%20AKIASTALE%20"));
+        assert!(!delete.body.contains("AccessKeyId=AKIASTALE&"));
+        assert!(!delete.body.contains("AccessKeyId=AKIAACTIVE"));
+        assert!(!delete.body.contains(" AKIASTALE "));
+
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let expected = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            "AKIAEXAMPLEMGMT",
+            "wJalrXUtnFEMI/EXAMPLEKEY",
+            None,
+            &delete.body,
+            now,
+        )
+        .unwrap();
+        let auth = delete.headers.iter().find(|(k, _)| k == "authorization").unwrap().1.as_str();
+        let expected_auth = expected.iter().find(|(k, _)| k == "authorization").unwrap().1.as_str();
+        assert_eq!(auth, expected_auth);
+        assert_eq!(
+            delete.headers.iter().find(|(k, _)| k == "host").unwrap().1,
+            "iam.amazonaws.com"
+        );
+        assert_eq!(
+            delete.headers.iter().find(|(k, _)| k == "x-amz-date").unwrap().1,
+            "20260707T120000Z"
+        );
+
+        for req in &seen {
+            assert!(!req.body.contains(secret), "new secret leaked into {}", req.body);
+            assert!(!req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+            assert!(!req.body.contains("kw-not-a-field"));
+            assert!(!req.headers.iter().any(|(_, v)| v.contains(secret) || v.contains("wJalr")));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_error_code_does_not_fall_through() {
+        // An empty <Code> is present. Skipping it would surface the next
+        // <Code>, which is attacker-controlled text in this fixture.
+        let xml = "<ErrorResponse><Error><Code></Code><Message>denied</Message>\
+                   <Code>LEAKED-CODE-SECRET</Code><Message>LEAKED-SECOND-MESSAGE</Message>\
+                   </Error></ErrorResponse>";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(403, xml)]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.list_keys(&mgmt()).await.unwrap_err();
+        assert_eq!(err.to_string(), "AWS ListAccessKeys failed: HTTP 403 — : denied");
+        let msg = err.to_string();
+        assert!(!msg.contains("LEAKED-CODE-SECRET"));
+        assert!(!msg.contains("LEAKED-SECOND-MESSAGE"));
+        assert!(!msg.contains("Unknown"));
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+        assert_eq!(prov.transport.seen().len(), 1);
+        assert!(!prov.transport.seen().iter().any(|r| r.body.contains("CreateAccessKey")));
+    }
 }

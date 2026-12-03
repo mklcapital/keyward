@@ -577,4 +577,65 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn object_policy_falls_back_to_read_only() {
+        // `{}` is not a policy array. Copying it would mint a token with no
+        // permission group; the read-only fallback is the safe scope.
+        let raw = "raw-token-secret";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                envelope(json!([
+                    { "id": "tok-obj", "name": "OLD-ADMIN-TOKEN", "policies": {} }
+                ])),
+            ),
+            FakeTransport::ok(
+                200,
+                envelope(json!({ "id": "tok-new", "value": raw, "name": "FROM-RESPONSE" })),
+            ),
+        ]);
+        let prov = Cloudflare::with_transport(fake);
+        let listed = prov.list_keys(&mgmt()).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key_id, "tok-obj");
+        assert_eq!(listed[0].capabilities, vec!["{}".to_string()]);
+
+        let cred = prov.create_key(&mgmt(), "kw-object", Some(&listed[0])).await.unwrap();
+        assert_eq!(cred.key_id, "tok-new");
+        assert_eq!(cred.extra.get("cf_token_value").unwrap(), raw);
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(raw);
+        assert_eq!(cred.secret, digest);
+
+        let seen = prov.transport.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(seen[1].bearer.as_deref(), Some("mgmt-token-value"));
+        assert!(seen[1].url.ends_with("/accounts/acct-123/tokens"));
+        let body = seen[1].body.clone().unwrap();
+        assert_eq!(body["name"], "kw-object");
+        assert_eq!(
+            body["policies"][0]["permission_groups"][0]["id"],
+            "6a018a9f2fc74eb6b293b0c548f38b39"
+        );
+        assert_eq!(
+            body["policies"][0]["resources"]["com.cloudflare.api.account.acct-123"]
+                ["com.cloudflare.edge.r2.bucket.*"],
+            "*"
+        );
+        let dumped = body.to_string();
+        assert!(!dumped.contains("{}"));
+        assert!(!dumped.contains(raw));
+        assert!(!dumped.contains(&digest));
+        assert!(!dumped.contains("mgmt-token-value"));
+        assert!(!dumped.contains("FROM-RESPONSE"));
+        assert!(!dumped.contains("OLD-ADMIN-TOKEN"));
+        assert!(!seen[1].url.contains(raw));
+        assert!(!seen[1].url.contains("mgmt-token-value"));
+        let stored = cred.extra.get("policies").unwrap();
+        assert_eq!(stored, &body["policies"].to_string());
+        assert!(stored.contains("6a018a9f2fc74eb6b293b0c548f38b39"));
+        assert!(!stored.contains("{}"));
+    }
 }
