@@ -577,4 +577,45 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn negative_error_code_is_preserved_and_does_not_mint() {
+        // `as_i64` keeps a negative code. Coercing it to 0, or reading
+        // `result.value` off a failed envelope, would hide the failure or leak
+        // a token the API echoed beside the error.
+        let raw = "RAW-NEGATIVE-CODE-TOKEN";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": false,
+                "errors": [{ "code": -1, "message": "nope" }],
+                "result": { "id": "tok-new", "value": raw, "name": "FROM-RESPONSE" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw-neg", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("[-1] nope"), "{msg}");
+        assert!(!msg.contains("[0]"), "{msg}");
+        assert!(!msg.contains("HTTP 200"), "{msg}");
+        assert!(!msg.contains(raw), "{msg}");
+        assert!(!msg.contains("tok-new"), "{msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(raw);
+        assert!(!msg.contains(&digest), "{msg}");
+
+        let seen = prov.transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "POST");
+        assert!(seen[0].url.ends_with("/accounts/acct-123/tokens"), "{}", seen[0].url);
+        assert_eq!(seen[0].bearer.as_deref(), Some("mgmt-token-value"));
+        let body = seen[0].body.as_ref().unwrap().to_string();
+        assert!(body.contains("kw-neg"), "{body}");
+        assert!(!body.contains(raw), "{body}");
+        assert!(!body.contains(&digest), "{body}");
+        assert!(!body.contains("tok-new"), "{body}");
+        assert!(!body.contains("FROM-RESPONSE"), "{body}");
+        assert!(!body.contains("mgmt-token-value"), "{body}");
+    }
 }

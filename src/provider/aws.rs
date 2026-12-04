@@ -813,6 +813,53 @@ mod tests {
     }
 
     #[test]
+    fn sigv4_userinfo_stays_on_the_signed_host() {
+        // `host_of` keeps userinfo. Stripping it would sign a different host
+        // than the one we send, and folding it into Authorization would mix
+        // URL credentials into the credential scope.
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let secret = "wJalr-SIGNING-SECRET";
+        let sign = |endpoint: &str| {
+            sigv4::sign_query_post(
+                endpoint,
+                "iam",
+                "us-east-1",
+                "AKIDEXAMPLE",
+                secret,
+                None,
+                "Action=ListAccessKeys&Version=2010-05-08",
+                date,
+            )
+            .unwrap()
+        };
+        let headers = sign("https://signer:not-the-secret@iam.amazonaws.com/ignored");
+        let host = headers.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str());
+        assert_eq!(host, Some("signer:not-the-secret@iam.amazonaws.com"));
+        let auth = headers.iter().find(|(k, _)| k == "authorization").unwrap().1.clone();
+        let bare_auth = sign("https://iam.amazonaws.com/")
+            .into_iter()
+            .find(|(k, _)| k == "authorization")
+            .unwrap()
+            .1;
+        assert_ne!(auth, bare_auth, "userinfo must change the signature");
+        assert!(!auth.contains("not-the-secret"), "userinfo is not a credential: {auth}");
+        assert!(!auth.contains('@'), "userinfo must not enter Authorization: {auth}");
+        let dumped = headers
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!dumped.contains(secret), "signing secret leaked: {dumped}");
+        assert!(!dumped.contains("ignored"), "path must not be signed: {dumped}");
+        assert!(!dumped.contains("%40"), "userinfo @ is not percent-encoded: {dumped}");
+        assert_eq!(
+            headers.iter().find(|(k, _)| k == "x-amz-date").map(|(_, v)| v.as_str()),
+            Some("20260707T120000Z")
+        );
+    }
+
+    #[test]
     fn form_encoding_uses_percent_twenty_not_plus() {
         let body = sigv4::encode_form(&[("Action", "Get Caller"), ("K", "a/b")]);
         assert_eq!(body, "Action=Get%20Caller&K=a%2Fb");
@@ -989,5 +1036,47 @@ mod tests {
     fn xml_list_parsing_handles_empty_metadata() {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_key_keeps_cdata_secret_literal() {
+        // The tag scanner does not understand CDATA. Unwrapping it, or taking
+        // the later plain secret, would store a different credential than the
+        // bytes AWS returned between the tags.
+        let marker = "CDATA-SECRET-ONCE/only==";
+        let wrapped = format!("<![CDATA[{marker}]]>");
+        let body = format!(
+            "<CreateAccessKeyResponse><CreateAccessKeyResult><AccessKey>\
+             <AccessKeyId>AKIAGOOD</AccessKeyId>\
+             <SecretAccessKey>{wrapped}</SecretAccessKey>\
+             <SecretAccessKey>LATER-PLAIN-SECRET</SecretAccessKey>\
+             </AccessKey></CreateAccessKeyResult></CreateAccessKeyResponse>"
+        );
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(200, &body),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let cred = prov.create_key(&mgmt(), "kw-not-a-field", None).await.unwrap();
+        assert_eq!(cred.key_id, "AKIAGOOD");
+        assert_eq!(cred.secret, wrapped);
+        assert_ne!(cred.secret, marker);
+        assert!(!cred.secret.contains("LATER-PLAIN-SECRET"));
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create; no delete");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("DeleteAccessKey")));
+        for req in &seen {
+            assert!(!req.body.contains(marker), "secret in body: {}", req.body);
+            assert!(!req.body.contains("LATER-PLAIN-SECRET"), "decoy in body: {}", req.body);
+            assert!(!req.body.contains("CDATA"), "wrapper in body: {}", req.body);
+            assert!(!req.body.contains("kw-not-a-field"), "name is not a form field: {}", req.body);
+            let headers = req.headers.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join("\n");
+            assert!(!headers.contains(marker), "secret in headers: {headers}");
+            assert!(!headers.contains("LATER-PLAIN-SECRET"), "decoy in headers: {headers}");
+            assert!(!headers.contains(&mgmt().secret), "signing secret in headers: {headers}");
+        }
     }
 }
