@@ -577,4 +577,40 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn create_key_string_error_entry_does_not_echo_the_token() {
+        // An errors element that is a string has no code or message. Indexing
+        // it must not dump the string, which is where a token value would land.
+        let token = "RAW-STRING-ERROR-TOKEN";
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(token);
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": false,
+                "errors": [token],
+                "result": { "id": "tok-new", "value": token, "name": "FROM-RESPONSE" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw-string-err", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("[0] unknown error"), "got: {msg}");
+        assert!(!msg.contains("HTTP 200"), "logical failure must not look like HTTP: {msg}");
+        assert!(!msg.contains(token), "token echoed: {msg}");
+        assert!(!msg.contains(&digest), "digest echoed: {msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "response name echoed: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "management token echoed: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.unwrap().to_string();
+        assert!(body.contains("kw-string-err"), "requested name missing: {body}");
+        assert!(!body.contains(token), "token in body: {body}");
+        assert!(!body.contains(&digest), "digest in body: {body}");
+        assert!(!body.contains("FROM-RESPONSE"), "response name in body: {body}");
+        assert!(!req.url.contains(token), "token in url: {}", req.url);
+    }
 }

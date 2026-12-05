@@ -990,4 +990,55 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn list_keys_percent_encodes_a_four_byte_iam_user() {
+        // U+1F511 is four UTF-8 bytes. Encoding it as a single code unit, or
+        // as lowercase hex, would sign a different user than the one we send.
+        let user = "svc-🔑";
+        let encoded = "UserName=svc-%F0%9F%94%91";
+        let mut cred = Credential::new("AKIAEXAMPLEMGMT", "wJalrXUtnFEMI/EXAMPLEKEY");
+        cred.extra.insert("iam_user".into(), user.into());
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let body = &seen[0].body;
+        assert_eq!(body, "Action=ListAccessKeys&UserName=svc-%F0%9F%94%91&Version=2010-05-08");
+        assert_eq!(body.matches("Action=").count(), 1);
+        assert_eq!(body.matches("UserName=").count(), 1);
+        assert!(body.contains(encoded));
+        assert!(!body.contains(user), "raw emoji in the body: {body}");
+        assert!(!body.contains("%f0"), "hex must be uppercase: {body}");
+        assert!(!body.contains("%ED"), "must not be UTF-16: {body}");
+        let expected = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            &cred.key_id,
+            &cred.secret,
+            None,
+            body,
+            prov.now(),
+        )
+        .unwrap();
+        let auth = seen[0].headers.iter().find(|(k, _)| k == "authorization").unwrap().1.clone();
+        let expected_auth = expected.iter().find(|(k, _)| k == "authorization").unwrap().1.clone();
+        assert_eq!(auth, expected_auth, "signature must cover the encoded user");
+        assert_eq!(
+            seen[0].headers.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()),
+            Some("iam.amazonaws.com")
+        );
+        assert_eq!(
+            seen[0].headers.iter().find(|(k, _)| k == "x-amz-date").map(|(_, v)| v.as_str()),
+            Some("20260707T120000Z")
+        );
+        let headers = seen[0].headers.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join("\n");
+        assert!(!body.contains(&cred.secret), "signing secret in body: {body}");
+        assert!(!headers.contains(&cred.secret), "signing secret in headers: {headers}");
+        assert!(!headers.contains(user), "raw emoji in headers: {headers}");
+    }
 }
