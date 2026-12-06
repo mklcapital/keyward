@@ -520,6 +520,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_key_rejects_uppercase_active_status() {
+        // AWS treats "ACTIVE" as a live key. R2's verify match is the exact
+        // string "active", so an uppercase status must fail closed and must
+        // not echo the token value Cloudflare put on the verify result.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            envelope(json!({
+                "id": "tok",
+                "status": "ACTIVE",
+                "value": "RAW-ACTIVE-STATUS-TOKEN"
+            })),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+
+        let mut cred = Credential::new("tok", "s3-secret");
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra.insert("cf_token_value".into(), "raw-token-secret".into());
+
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("not active"), "got: {msg}");
+        assert!(msg.contains("ACTIVE"), "got: {msg}");
+        assert!(!msg.contains("RAW-ACTIVE-STATUS-TOKEN"), "got: {msg}");
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key("RAW-ACTIVE-STATUS-TOKEN");
+        assert!(!msg.contains(&digest), "got: {msg}");
+        assert!(!msg.contains("raw-token-secret"), "got: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "got: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/verify"));
+        assert_eq!(req.bearer.as_deref(), Some("raw-token-secret"));
+        assert!(!req.url.contains("RAW-ACTIVE-STATUS-TOKEN"));
+        assert!(!req.url.contains("raw-token-secret"));
+        assert!(!req.url.contains("mgmt-token-value"));
+        assert!(!req.url.contains(&digest));
+    }
+
+    #[tokio::test]
     async fn verify_key_errors_without_required_extras() {
         let fake = FakeTransport::new(vec![]); // no request should be made
         let prov = Cloudflare::with_transport(fake);
