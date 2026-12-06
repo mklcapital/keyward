@@ -40,7 +40,18 @@ pub struct Options {
 
 pub async fn rotate(t: &Target, store: &dyn SecretStore, opts: &Options) -> Result<RotationOutcome> {
     let prov = provider::get(&t.provider)?;
+    rotate_with(t, store, opts, prov.as_ref()).await
+}
 
+/// Same flow as [`rotate`], with the provider injected so tests can stop the
+/// pipeline after mint or skip revoke without a live cloud account. Production
+/// always resolves the provider from the target name via [`rotate`].
+async fn rotate_with(
+    t: &Target,
+    store: &dyn SecretStore,
+    opts: &Options,
+    prov: &dyn provider::Provider,
+) -> Result<RotationOutcome> {
     let mgmt = store
         .read(&t.vault, &t.management_item, &t.mgmt_field_key_id, &t.mgmt_field_secret)
         .await
@@ -116,4 +127,181 @@ pub async fn rotate(t: &Target, store: &dyn SecretStore, opts: &Options) -> Resu
         dry_run: false,
         sealed_recipe,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Credential;
+    use crate::provider::Provider;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    fn target() -> Target {
+        Target {
+            name: "b2-service".into(),
+            provider: "backblaze".into(),
+            vault: "Personal".into(),
+            item: "svc".into(),
+            field_key_id: "svcKey".into(),
+            field_secret: "svcSecret".into(),
+            management_item: "mgmt".into(),
+            mgmt_field_key_id: "mgmtKey".into(),
+            mgmt_field_secret: "mgmtSecret".into(),
+            key_name_prefix: "cust-prefix".into(),
+            schedule: None,
+            recipe_recipient: None,
+            console_url: None,
+        }
+    }
+
+    struct MemStore {
+        mgmt: Credential,
+        service: Credential,
+        written: Mutex<Option<(String, String, String, bool)>>,
+    }
+
+    struct FakeProv {
+        fail_verify: bool,
+        seen: Mutex<Vec<&'static str>>,
+        revoked_id: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl SecretStore for MemStore {
+        async fn read(
+            &self,
+            _vault: &str,
+            item: &str,
+            _field_key_id: &str,
+            _field_secret: &str,
+        ) -> Result<Credential> {
+            if item == "mgmt" {
+                return Ok(self.mgmt.clone());
+            }
+            Ok(self.service.clone())
+        }
+
+        async fn write(
+            &self,
+            _vault: &str,
+            item: &str,
+            _field_key_id: &str,
+            _field_secret: &str,
+            cred: &Credential,
+            keep_previous: bool,
+        ) -> Result<()> {
+            *self.written.lock().unwrap() =
+                Some((item.to_string(), cred.key_id.clone(), cred.secret.clone(), keep_previous));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Provider for FakeProv {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn list_keys(&self, mgmt: &Credential) -> Result<Vec<KeyInfo>> {
+            self.seen.lock().unwrap().push("list");
+            assert_eq!(mgmt.key_id, "mgmt-id");
+            assert_eq!(mgmt.secret, "mgmt-secret-DO-NOT-LEAK");
+            Ok(vec![KeyInfo {
+                key_id: "old-key".into(),
+                name: None,
+                capabilities: vec!["readFiles".into()],
+                bucket_id: Some("bucket-tight".into()),
+            }])
+        }
+
+        async fn create_key(
+            &self,
+            mgmt: &Credential,
+            name: &str,
+            _like: Option<&KeyInfo>,
+        ) -> Result<Credential> {
+            self.seen.lock().unwrap().push("create");
+            assert_eq!(mgmt.secret, "mgmt-secret-DO-NOT-LEAK");
+            assert!(!name.contains("DO-NOT-LEAK"));
+            Ok(Credential::new("new-key", "new-secret-DO-NOT-LEAK"))
+        }
+
+        async fn verify_key(&self, cred: &Credential) -> Result<()> {
+            self.seen.lock().unwrap().push("verify");
+            assert_eq!(cred.secret, "new-secret-DO-NOT-LEAK");
+            if self.fail_verify {
+                return Err(anyhow::anyhow!("verify refused"));
+            }
+            Ok(())
+        }
+
+        async fn revoke_key(&self, mgmt: &Credential, key_id: &str) -> Result<()> {
+            self.seen.lock().unwrap().push("revoke");
+            assert_eq!(mgmt.secret, "mgmt-secret-DO-NOT-LEAK");
+            assert_ne!(mgmt.secret, "new-secret-DO-NOT-LEAK");
+            *self.revoked_id.lock().unwrap() = Some(key_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn harness(fail_verify: bool) -> (Target, MemStore, FakeProv) {
+        let store = MemStore {
+            mgmt: Credential::new("mgmt-id", "mgmt-secret-DO-NOT-LEAK"),
+            service: Credential::new("old-key", "old-secret-DO-NOT-LEAK"),
+            written: Mutex::new(None),
+        };
+        let prov = FakeProv {
+            fail_verify,
+            seen: Mutex::new(Vec::new()),
+            revoked_id: Mutex::new(None),
+        };
+        (target(), store, prov)
+    }
+
+    fn assert_no_secret(msg: &str) {
+        assert!(!msg.contains("new-secret-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("old-secret-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("mgmt-secret-DO-NOT-LEAK"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn verify_failure_does_not_store_or_revoke() {
+        // A key that fails verification must not be written and must not
+        // replace the live credential. The provider error stays generic.
+        let (t, store, prov) = harness(true);
+        let err = rotate_with(&t, &store, &Options { dry_run: false, revoke: true }, &prov)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("verifying new key"), "{msg}");
+        assert!(msg.contains("verify refused"), "{msg}");
+        assert_no_secret(&msg);
+        assert!(store.written.lock().unwrap().is_none());
+        assert!(prov.revoked_id.lock().unwrap().is_none());
+        assert_eq!(prov.seen.lock().unwrap().as_slice(), ["list", "create", "verify"]);
+    }
+
+    #[tokio::test]
+    async fn no_revoke_stores_the_new_key_and_leaves_the_old_one() {
+        // `--no-revoke` is the grace window: the new secret is stored, and
+        // the old key id is reported but not deactivated.
+        let (t, store, prov) = harness(false);
+        let out = rotate_with(&t, &store, &Options { dry_run: false, revoke: false }, &prov)
+            .await
+            .unwrap();
+        assert_eq!(out.new_key_id, "new-key");
+        assert_eq!(out.old_key_id.as_deref(), Some("old-key"));
+        assert!(!out.revoked_old);
+        assert!(prov.revoked_id.lock().unwrap().is_none());
+        assert_eq!(prov.seen.lock().unwrap().as_slice(), ["list", "create", "verify"]);
+        let written = store.written.lock().unwrap().clone().unwrap();
+        assert_eq!(written.0, "svc");
+        assert_ne!(written.0, "mgmt");
+        assert_eq!(written.1, "new-key");
+        assert_eq!(written.2, "new-secret-DO-NOT-LEAK");
+        assert_ne!(written.2, "mgmt-secret-DO-NOT-LEAK");
+        assert_ne!(written.2, "old-secret-DO-NOT-LEAK");
+        assert!(written.3);
+    }
 }
