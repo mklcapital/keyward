@@ -577,4 +577,76 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn empty_policy_array_falls_back_to_read_only() {
+        // `policies: []` is present, so list keeps the text "[]". It is not a
+        // usable policy: create must fall back to the read-only group rather
+        // than minting a token with an empty policy array.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                envelope(json!([
+                    { "id": "tok-empty", "name": "old", "policies": [] }
+                ])),
+            ),
+            FakeTransport::ok(
+                200,
+                envelope(json!({
+                    "id": "tok-new",
+                    "value": "raw-token-secret",
+                    "name": "FROM-RESPONSE"
+                })),
+            ),
+        ]);
+        let prov = Cloudflare::with_transport(fake);
+
+        let keys = prov.list_keys(&mgmt()).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key_id, "tok-empty");
+        assert_eq!(keys[0].name.as_deref(), Some("old"));
+        assert_eq!(keys[0].capabilities, vec!["[]".to_string()]);
+
+        let cred = prov.create_key(&mgmt(), "kw-empty", Some(&keys[0])).await.unwrap();
+        assert_eq!(cred.key_id, "tok-new");
+        assert_eq!(
+            cred.secret,
+            Cloudflare::<ReqwestTransport>::derive_secret_access_key("raw-token-secret")
+        );
+        assert_ne!(cred.secret, "raw-token-secret");
+        assert_eq!(cred.extra.get("account_id").unwrap(), "acct-123");
+
+        let seen = prov.transport.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(
+            seen[0].url,
+            "https://api.cloudflare.com/client/v4/accounts/acct-123/tokens"
+        );
+        assert_eq!(seen[0].bearer.as_deref(), Some("mgmt-token-value"));
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(seen[1].url, seen[0].url);
+        assert_eq!(seen[1].bearer.as_deref(), Some("mgmt-token-value"));
+
+        let sent = seen[1].body.clone().unwrap();
+        assert_eq!(sent["name"], "kw-empty");
+        assert_ne!(sent["name"], "FROM-RESPONSE");
+        assert_ne!(sent["policies"], json!([]));
+        assert_eq!(
+            sent["policies"][0]["permission_groups"][0]["id"],
+            "6a018a9f2fc74eb6b293b0c548f38b39"
+        );
+        assert_eq!(sent["policies"][0]["effect"], "allow");
+        assert_eq!(
+            sent["policies"][0]["resources"]["com.cloudflare.api.account.acct-123"]
+                ["com.cloudflare.edge.r2.bucket.*"],
+            "*"
+        );
+        let body = sent.to_string();
+        assert!(!body.contains("raw-token-secret"));
+        assert!(!body.contains("mgmt-token-value"));
+        assert!(!body.contains("FROM-RESPONSE"));
+        assert!(!seen[1].url.contains("raw-token-secret"));
+        assert!(!seen[1].url.contains("mgmt-token-value"));
+    }
 }

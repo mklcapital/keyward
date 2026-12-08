@@ -428,4 +428,37 @@ mod tests {
         let n = run(&cfg, &path, &hook, None).await.unwrap();
         assert_eq!(n, 0);
     }
+
+    #[tokio::test]
+    async fn future_last_run_does_not_skip_a_due_target() {
+        // The loop keys off next_run. A last_run parked in the future must not
+        // pause a target whose next_run is already due, and the fire must
+        // replace that future stamp.
+        let cfg = cfg_with(vec![("t", Some(sched("30d", "0s")))]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        let due = Utc::now() - chrono::Duration::seconds(5);
+        let future = Utc::now() + chrono::Duration::days(10);
+        let mut state = State::default();
+        state.next_run.insert("t".into(), due);
+        state.last_run.insert("t".into(), future);
+        state.save(&path).unwrap();
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = CountingHook { count: count.clone(), fired: fired.clone() };
+
+        let n = run(&cfg, &path, &hook, Some(1)).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(&*fired.lock().unwrap(), &vec!["t".to_string()]);
+
+        let after = State::load(&path).unwrap();
+        let last = after.last_run["t"];
+        assert_ne!(last, future);
+        assert!(last < future, "future last_run was kept: {last} vs {future}");
+        assert!(last > Utc::now() - chrono::Duration::minutes(2));
+        assert!(after.next_run["t"] > Utc::now() + chrono::Duration::days(29));
+        assert_ne!(after.next_run["t"], due);
+    }
 }

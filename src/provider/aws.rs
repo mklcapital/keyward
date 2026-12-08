@@ -990,4 +990,54 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn iam_user_unreserved_characters_stay_literal() {
+        // RFC 3986 unreserved characters must not be percent-encoded. Encoding
+        // `.` `_` `-` `~` would change the signed body for an ordinary IAM user.
+        let user = "svc.backup_1-west~2";
+        let secret = "mgmt-secret-DO-NOT-LEAK";
+        let mut cred = Credential::new("AKIAEXAMPLEMGMT", secret);
+        cred.extra.insert("iam_user".into(), user.into());
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "https://iam.amazonaws.com/");
+        let body = "Action=ListAccessKeys&UserName=svc.backup_1-west~2&Version=2010-05-08";
+        assert_eq!(req.body, body);
+        assert_eq!(req.body.matches("Action=").count(), 1);
+        assert_eq!(req.body.matches("UserName=").count(), 1);
+        assert!(!req.body.contains('%'));
+        assert!(!req.body.contains("%2E") && !req.body.contains("%5F"));
+        assert!(!req.body.contains("%2D") && !req.body.contains("%7E"));
+        assert!(!req.body.contains(secret));
+
+        use chrono::TimeZone;
+        let expected = sigv4::sign_query_post(
+            "https://iam.amazonaws.com/",
+            "iam",
+            "us-east-1",
+            "AKIAEXAMPLEMGMT",
+            secret,
+            None,
+            body,
+            chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(req.headers, expected);
+        let host = req.headers.iter().find(|(k, _)| k == "host").unwrap();
+        assert_eq!(host.1, "iam.amazonaws.com");
+        let date = req.headers.iter().find(|(k, _)| k == "x-amz-date").unwrap();
+        assert_eq!(date.1, "20260707T120000Z");
+        for (_, value) in &req.headers {
+            assert!(!value.contains(secret), "signing secret leaked into a header: {value}");
+        }
+    }
 }
