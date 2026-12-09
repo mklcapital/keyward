@@ -73,3 +73,47 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::load;
+
+    #[test]
+    fn spaced_humantime_is_trimmed_and_the_file_stays() {
+        // humantime trims surrounding spaces. " 30d" is 30 days, not a parse
+        // error and not zero. Loading must not rewrite the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        let raw = "\
+# KEEP-FILE-BYTES
+[[target]]
+name = \"t\"
+provider = \"aws\"
+vault = \"v\"
+item = \"i\"
+field_key_id = \"kid\"
+field_secret = \"sec\"
+management_item = \"m\"
+mgmt_field_key_id = \"mk\"
+mgmt_field_secret = \"ms\"
+key_name_prefix = \"pfx\"
+
+[target.schedule]
+interval = \" 30d\"
+jitter = \"36h \"
+";
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load(path.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.target.len(), 1);
+        let sched = cfg.target[0].schedule.as_ref().unwrap();
+        assert_eq!(sched.interval.as_secs(), 30 * 24 * 3600);
+        assert_eq!(sched.jitter.as_secs(), 36 * 3600);
+        assert_ne!(sched.interval.as_secs(), 0);
+        assert_eq!(cfg.target[0].field_key_id, "kid");
+        assert_eq!(cfg.target[0].key_name_prefix, "pfx");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        assert!(raw.contains("\" 30d\""));
+        assert!(raw.contains("\"36h \""));
+        assert!(raw.contains("KEEP-FILE-BYTES"));
+    }
+}

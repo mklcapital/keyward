@@ -34,3 +34,20 @@ pub fn get(name: &str) -> Result<Box<dyn Provider>> {
         other => anyhow::bail!("unknown provider: {other}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::get;
+
+    #[test]
+    fn surrounding_whitespace_is_not_a_provider_alias() {
+        // Trimming before the match would route "aws " at the real AWS
+        // provider. The supplied spelling is the whole error.
+        for name in [" aws", "aws ", "aws\n", "b2\t", "r2 ", ""] {
+            match get(name) {
+                Err(err) => assert_eq!(err.to_string(), format!("unknown provider: {name}")),
+                Ok(_) => panic!("whitespace must not select a provider: {name:?}"),
+            }
+        }
+    }
+}

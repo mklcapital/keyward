@@ -990,4 +990,109 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn iam_user_del_is_one_uppercase_percent_field() {
+        // DEL is not an unreserved character. It must be one %7F, not a raw
+        // 0x7F that could split a log line and not a lowercase %7f.
+        let user = "svc\u{007f}root";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+        let mut cred = Credential::new("AKIAEXAMPLEMGMT", "wJalrXUtnFEMI/EXAMPLEKEY");
+        cred.extra.insert("iam_user".into(), user.into());
+
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(
+            req.body,
+            "Action=ListAccessKeys&UserName=svc%7Froot&Version=2010-05-08"
+        );
+        assert_eq!(req.body.matches("Action=").count(), 1);
+        assert_eq!(req.body.matches("UserName=").count(), 1);
+        assert_eq!(req.body.matches("%7F").count(), 1);
+        assert!(!req.body.contains('\u{007f}'));
+        assert!(!req.body.contains("%7f"));
+        assert!(!req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+        assert_eq!(req.url, IAM_ENDPOINT);
+
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let expected = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            "AKIAEXAMPLEMGMT",
+            "wJalrXUtnFEMI/EXAMPLEKEY",
+            None,
+            &req.body,
+            date,
+        )
+        .unwrap();
+        let auth = |headers: &[(String, String)]| {
+            headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone())
+        };
+        assert_eq!(auth(&req.headers), auth(&expected));
+        assert!(req.headers.iter().any(|(k, v)| k == "host" && v == "iam.amazonaws.com"));
+        assert!(req.headers.iter().any(|(k, v)| k == "x-amz-date" && v == "20260707T120000Z"));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains("wJalrXUtnFEMI/EXAMPLEKEY")));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains('\u{007f}')));
+    }
+
+    #[tokio::test]
+    async fn empty_session_token_is_still_a_signed_header() {
+        // Some("") is not None. Dropping an empty token would sign a different
+        // request than the one STS receives.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            &caller_identity_xml("arn:aws:iam::123456789012:user/svc-backups"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let mut cred = Credential::new("AKIANEW", "new-secret-DO-NOT-LEAK");
+        cred.extra.insert("session_token".into(), "".into());
+
+        prov.verify_key(&cred).await.unwrap();
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.url, STS_ENDPOINT);
+        assert_eq!(req.body, "Action=GetCallerIdentity&Version=2011-06-15");
+        assert!(!req.body.contains("session_token"));
+        assert!(!req.body.contains("new-secret-DO-NOT-LEAK"));
+        let tokens: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "x-amz-security-token")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tokens, vec![""]);
+
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let sign = |token: Option<&str>| {
+            sigv4::sign_query_post(
+                STS_ENDPOINT,
+                "sts",
+                AWS_REGION,
+                "AKIANEW",
+                "new-secret-DO-NOT-LEAK",
+                token,
+                &req.body,
+                date,
+            )
+            .unwrap()
+        };
+        let auth = |headers: &[(String, String)]| {
+            headers.iter().find(|(k, _)| k == "authorization").unwrap().1.clone()
+        };
+        assert_eq!(auth(&req.headers), auth(&sign(Some(""))));
+        assert_ne!(auth(&req.headers), auth(&sign(None)));
+        assert!(auth(&req.headers).contains("x-amz-security-token"));
+        assert!(req.headers.iter().any(|(k, v)| k == "x-amz-date" && v == "20260707T120000Z"));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains("new-secret-DO-NOT-LEAK")));
+    }
 }
