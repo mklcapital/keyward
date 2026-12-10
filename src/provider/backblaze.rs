@@ -50,6 +50,29 @@ impl Backblaze {
     }
 }
 
+/// Capabilities copied from the key being replaced. An empty *list* falls back
+/// to read-only; a list that merely contains a blank string does not.
+fn capabilities_for(like: Option<&KeyInfo>) -> Vec<String> {
+    like.map(|k| k.capabilities.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| vec!["listBuckets".into(), "listFiles".into(), "readFiles".into()])
+}
+
+/// JSON body for `b2_create_key`. Split out so the scope decision can be tested
+/// without the live authorize call.
+fn create_key_body(
+    account_id: &str,
+    name: &str,
+    like: Option<&KeyInfo>,
+) -> (serde_json::Value, Vec<String>) {
+    let caps = capabilities_for(like);
+    let mut body = json!({ "accountId": account_id, "capabilities": caps, "keyName": name });
+    if let Some(b) = like.and_then(|k| k.bucket_id.as_ref()) {
+        body["bucketId"] = json!(b);
+    }
+    (body, caps)
+}
+
 #[async_trait]
 impl Provider for Backblaze {
     fn id(&self) -> &'static str {
@@ -88,14 +111,7 @@ impl Provider for Backblaze {
 
     async fn create_key(&self, mgmt: &Credential, name: &str, like: Option<&KeyInfo>) -> Result<Credential> {
         let a = self.authorize(mgmt).await?;
-        let caps: Vec<String> = like
-            .map(|k| k.capabilities.clone())
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| vec!["listBuckets".into(), "listFiles".into(), "readFiles".into()]);
-        let mut body = json!({ "accountId": a.account_id, "capabilities": caps, "keyName": name });
-        if let Some(b) = like.and_then(|k| k.bucket_id.as_ref()) {
-            body["bucketId"] = json!(b);
-        }
+        let (body, caps) = create_key_body(&a.account_id, name, like);
         let v: serde_json::Value = self
             .http
             .post(format!("{}/b2api/v3/b2_create_key", a.api_url))
@@ -133,5 +149,54 @@ impl Provider for Backblaze {
             .error_for_status()
             .context("B2 delete_key failed")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_capabilities_are_not_widened_to_read_only() {
+        // An empty list falls back to read-only. A list whose only entry is
+        // blank is still a list, so the replacement must not gain listBuckets,
+        // listFiles, or readFiles. A space is not trimmed into that fallback.
+        let blank = KeyInfo {
+            key_id: "old".into(),
+            name: None,
+            capabilities: vec!["".into()],
+            bucket_id: Some("bkt-empty".into()),
+        };
+        let (body, caps) = create_key_body("acct-1", "kw-blank", Some(&blank));
+        assert_eq!(caps, vec!["".to_string()]);
+        assert_eq!(body["capabilities"], json!([""]));
+        assert_eq!(body["bucketId"], "bkt-empty");
+        assert_eq!(body["keyName"], "kw-blank");
+        assert_eq!(body["accountId"], "acct-1");
+        assert_eq!(body.as_object().unwrap().len(), 4);
+        let rendered = body.to_string();
+        assert!(!rendered.contains("listBuckets"), "{rendered}");
+        assert!(!rendered.contains("listFiles"), "{rendered}");
+        assert!(!rendered.contains("readFiles"), "{rendered}");
+        assert!(!rendered.contains("deleteFiles"), "{rendered}");
+
+        let spaced = KeyInfo {
+            key_id: "old".into(),
+            name: None,
+            capabilities: vec![" ".into()],
+            bucket_id: None,
+        };
+        let (body, caps) = create_key_body("acct-1", "kw-space", Some(&spaced));
+        assert_eq!(caps, vec![" ".to_string()]);
+        assert_eq!(body["capabilities"], json!([" "]));
+        assert_eq!(body["keyName"], "kw-space");
+        assert_eq!(body["accountId"], "acct-1");
+        assert!(body.get("bucketId").is_none(), "no bucket on the old key");
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        let rendered = body.to_string();
+        assert!(!rendered.contains("listBuckets"), "{rendered}");
+        assert!(!rendered.contains("listFiles"), "{rendered}");
+        assert!(!rendered.contains("readFiles"), "{rendered}");
+        assert!(!rendered.contains("deleteFiles"), "{rendered}");
     }
 }

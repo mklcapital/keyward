@@ -990,4 +990,58 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn iam_user_nbsp_is_utf8_percent_encoded_not_a_space() {
+        // U+00A0 looks like a space but is not one. It must be the two-byte
+        // UTF-8 sequence %C2%A0, not %20 and not a raw NBSP that would split
+        // the IAM user into a different name.
+        let user = "svc\u{00a0}root";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+        let mut cred = Credential::new("AKIAEXAMPLEMGMT", "wJalrXUtnFEMI/EXAMPLEKEY");
+        cred.extra.insert("iam_user".into(), user.into());
+
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(
+            req.body,
+            "Action=ListAccessKeys&UserName=svc%C2%A0root&Version=2010-05-08"
+        );
+        assert_eq!(req.body.matches("Action=").count(), 1);
+        assert_eq!(req.body.matches("UserName=").count(), 1);
+        assert_eq!(req.body.matches("%C2%A0").count(), 1);
+        assert!(!req.body.contains("%20"));
+        assert!(!req.body.contains("%c2%a0"));
+        assert!(!req.body.contains('\u{00a0}'));
+        assert!(!req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+        assert_eq!(req.url, IAM_ENDPOINT);
+
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let expected = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            "AKIAEXAMPLEMGMT",
+            "wJalrXUtnFEMI/EXAMPLEKEY",
+            None,
+            &req.body,
+            date,
+        )
+        .unwrap();
+        let auth = |headers: &[(String, String)]| {
+            headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone())
+        };
+        assert_eq!(auth(&req.headers), auth(&expected));
+        assert!(req.headers.iter().any(|(k, v)| k == "host" && v == "iam.amazonaws.com"));
+        assert!(req.headers.iter().any(|(k, v)| k == "x-amz-date" && v == "20260707T120000Z"));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains("wJalrXUtnFEMI/EXAMPLEKEY")));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains('\u{00a0}')));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains("%20")));
+    }
 }
