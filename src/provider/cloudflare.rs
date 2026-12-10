@@ -577,4 +577,52 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn null_success_does_not_mint_or_echo_the_token() {
+        // JSON null is not success. A token value sitting next to it must not
+        // be stored, and the error must not echo it or its derived secret.
+        let raw = "RAW-NULL-SUCCESS-TOKEN";
+        let derived = Cloudflare::<ReqwestTransport>::derive_secret_access_key(raw);
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": null,
+                "errors": [],
+                "result": {
+                    "id": "tok-new",
+                    "value": raw,
+                    "name": "FROM-RESPONSE"
+                }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+
+        let err = prov.create_key(&mgmt(), "kw-null", None).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cloudflare create token"), "{msg}");
+        assert!(msg.contains("no error detail from Cloudflare"), "{msg}");
+        assert!(!msg.contains("HTTP 200"), "{msg}");
+        assert!(!msg.contains(raw), "{msg}");
+        assert!(!msg.contains(&derived), "{msg}");
+        assert!(!msg.contains("tok-new"), "{msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let seen = prov.transport.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, format!("{API_BASE}/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.as_ref().expect("create body");
+        assert_eq!(body["name"], "kw-null");
+        assert_ne!(body["name"], "FROM-RESPONSE");
+        let rendered = format!("{url} {body}", url = req.url, body = body);
+        assert!(!rendered.contains(raw), "{rendered}");
+        assert!(!rendered.contains(&derived), "{rendered}");
+        assert!(!rendered.contains("mgmt-token-value"), "{rendered}");
+        assert!(!rendered.contains("tok-new"), "{rendered}");
+        assert!(!rendered.contains("FROM-RESPONSE"), "{rendered}");
+    }
 }
