@@ -577,4 +577,45 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn numeric_token_id_is_not_a_key_id_and_does_not_keep_the_value() {
+        // A numeric id must not become "9" (that would later be revoked as a
+        // real token). A numeric name and a null policy are dropped, and a
+        // token value sitting on the list payload is not stored.
+        let raw = "RAW-LIST-TOKEN";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            envelope(json!([
+                { "id": 9, "name": 7, "policies": null, "value": raw },
+                { "id": "tok-real", "name": "kept", "policies": [{ "effect": "allow" }] },
+            ])),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+
+        let keys = prov.list_keys(&mgmt()).await.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].key_id, "");
+        assert_ne!(keys[0].key_id, "9");
+        assert!(keys[0].name.is_none(), "numeric name is not a string");
+        assert!(keys[0].capabilities.is_empty(), "null policies are not a capability");
+        let dumped = format!("{keys:?}");
+        assert!(!dumped.contains(raw), "{dumped}");
+        assert!(!dumped.contains("null"), "{dumped}");
+        assert!(!dumped.contains('9'), "{dumped}");
+        assert_eq!(keys[1].key_id, "tok-real");
+        assert_eq!(keys[1].name.as_deref(), Some("kept"));
+        assert_eq!(keys[1].capabilities.len(), 1);
+        assert!(!keys[1].capabilities[0].contains(raw));
+
+        let seen = prov.transport.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.url, format!("{API_BASE}/accounts/acct-123/tokens"));
+        assert!(!req.url.contains("/tokens/9"), "{}", req.url);
+        assert!(req.body.is_none());
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        assert_ne!(req.bearer.as_deref(), Some(raw));
+    }
 }

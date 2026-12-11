@@ -428,4 +428,55 @@ mod tests {
         let n = run(&cfg, &path, &hook, None).await.unwrap();
         assert_eq!(n, 0);
     }
+
+    #[test]
+    fn format_plan_buckets_separate_due_hour_and_day() {
+        // The printer is what an operator reads before a rotation. A past slot
+        // is "due now"; 60 minutes is an hour, not "in 60m"; a day is not "in 24h".
+        // An empty plan does not invent a target.
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let mk = |name: &str, mins: i64, fresh: bool| PlanEntry {
+            target: name.into(),
+            next_run: now + chrono::Duration::minutes(mins),
+            freshly_scheduled: fresh,
+        };
+
+        assert_eq!(format_plan(&[], now), "(no targets have a [schedule] block)");
+
+        let text = format_plan(
+            &[
+                mk("overdue", -1, false),
+                mk("soon", 59, true),
+                mk("hour", 60, false),
+                mk("day", 24 * 60, true),
+            ],
+            now,
+        );
+        assert!(text.contains("overdue"), "{text}");
+        assert!(text.contains("due now"), "{text}");
+        assert!(text.contains("[persisted]"), "{text}");
+        assert!(text.contains("in 59m"), "{text}");
+        assert!(text.contains("[new]"), "{text}");
+        assert!(text.contains("in 1h0m"), "{text}");
+        assert!(!text.contains("in 60m"), "{text}");
+        assert!(text.contains("in 1d0h"), "{text}");
+        assert!(!text.contains("in 24h"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+
+        let exact = format_plan(&[mk("exact", 0, false)], now);
+        assert!(exact.contains("in 0m"), "{exact}");
+        assert!(!exact.contains("due now"), "{exact}");
+    }
+
+    #[test]
+    fn zero_interval_lands_on_the_base_instant() {
+        // A 0s schedule must not invent a day of delay, and must not move
+        // backward. The next slot is the base, so the target is due immediately.
+        use chrono::TimeZone;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let base = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let next = next_run_from(base, &sched("0s", "0s"), &mut rng);
+        assert_eq!(next, base);
+    }
 }
