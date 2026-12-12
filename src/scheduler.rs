@@ -428,4 +428,49 @@ mod tests {
         let n = run(&cfg, &path, &hook, None).await.unwrap();
         assert_eq!(n, 0);
     }
+
+    #[tokio::test]
+    async fn zero_iters_persists_a_fresh_plan_without_firing_or_rerolling() {
+        // max_iters 0 must still seed and save a new slot. Skipping plan()
+        // when nothing will fire would leave the file empty, and the next
+        // start would roll a different jitter. An on-demand sibling stays out.
+        let cfg = cfg_with(vec![
+            ("alpha", Some(sched("30d", "0s"))),
+            ("on-demand", None),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        let count = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = CountingHook { count: count.clone(), fired: fired.clone() };
+
+        let before = Utc::now();
+        let n = run(&cfg, &path, &hook, Some(0)).await.unwrap();
+        let after = Utc::now();
+        assert_eq!(n, 0);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(fired.lock().unwrap().is_empty());
+
+        let state = State::load(&path).unwrap();
+        assert!(state.last_run.is_empty());
+        assert_eq!(state.next_run.len(), 1);
+        assert!(!state.next_run.contains_key("on-demand"));
+        let first = state.next_run["alpha"];
+        let lo = before + chrono::Duration::days(30) - chrono::Duration::seconds(2);
+        let hi = after + chrono::Duration::days(30) + chrono::Duration::seconds(2);
+        assert!(first >= lo && first <= hi, "next {first} not in [{lo}, {hi}]");
+        assert!(first > after, "a fresh 30d slot must not be due");
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("alpha"));
+        assert!(!raw.contains("on-demand"));
+
+        let n2 = run(&cfg, &path, &hook, Some(0)).await.unwrap();
+        assert_eq!(n2, 0);
+        let again = State::load(&path).unwrap();
+        assert_eq!(again.next_run.get("alpha"), Some(&first));
+        assert!(again.last_run.is_empty());
+        assert!(!again.next_run.contains_key("on-demand"));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
 }
