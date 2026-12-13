@@ -990,4 +990,45 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn create_key_http_199_still_mints() {
+        // Success is `status < 300`, so a 199 is a minted key. A later change
+        // that requires a 2xx status would drop the secret on the floor.
+        let secret = "minted-at-199-only==";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                199,
+                &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")]),
+            ),
+            FakeTransport::ok(199, &create_key_xml("AKIA199", secret)),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let cred = prov.create_key(&mgmt(), "kw-199", None).await.unwrap();
+        assert_eq!(cred.key_id, "AKIA199");
+        assert_eq!(cred.secret, secret);
+        assert_eq!(cred.extra.get("iam_user").map(String::as_str), Some("svc-backups"));
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create; 199 must not be retried");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+        for req in &seen {
+            assert!(!req.body.contains(secret), "secret leaked into {}", req.body);
+            assert!(
+                !req.headers.iter().any(|(_, v)| v.contains(secret)),
+                "secret leaked into headers"
+            );
+            assert!(
+                !req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"),
+                "signing secret leaked into {}",
+                req.body
+            );
+            assert!(
+                !req.headers.iter().any(|(_, v)| v.contains("wJalrXUtnFEMI/EXAMPLEKEY")),
+                "signing secret leaked into headers"
+            );
+        }
+    }
 }

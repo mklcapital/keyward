@@ -73,3 +73,48 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    #[test]
+    fn bare_zero_interval_is_zero_delay() {
+        // humantime accepts a unitless "0" as a zero duration. It must not
+        // fail the load, and it must not fall through to a 30d default.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        let raw = "\
+[[target]]
+name = \"alpha\"
+provider = \"aws\"
+vault = \"v\"
+item = \"i\"
+management_item = \"m\"
+
+[target.schedule]
+interval = \"0\"
+";
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        assert_eq!(cfg.target.len(), 1);
+        let t = &cfg.target[0];
+        assert_eq!(t.name, "alpha");
+        assert_eq!(t.provider, "aws");
+        assert_eq!(t.field_key_id, "keyID");
+        assert_eq!(t.field_secret, "applicationKey");
+        assert_eq!(t.key_name_prefix, "keyward");
+        let sched = t.schedule.as_ref().expect("schedule present");
+        assert_eq!(sched.interval, std::time::Duration::ZERO);
+        assert_eq!(sched.jitter, std::time::Duration::ZERO);
+
+        let base = chrono::DateTime::parse_from_rfc3339("2026-07-07T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let next = crate::scheduler::next_run_from(base, sched, &mut rng);
+        assert_eq!(next, base);
+    }
+}

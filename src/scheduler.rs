@@ -373,6 +373,28 @@ mod tests {
         assert_eq!(s, State::default());
     }
 
+    #[test]
+    fn format_plan_keeps_119_seconds_in_one_minute() {
+        // num_minutes truncates toward zero. 119s is still "in 1m"; 120s is "in 2m".
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let entry = |secs: i64| PlanEntry {
+            target: "alpha".into(),
+            next_run: now + chrono::Duration::seconds(secs),
+            freshly_scheduled: false,
+        };
+        let at_119 = format_plan(&[entry(119)], now);
+        assert!(at_119.contains("(in 1m) [persisted]"), "{at_119}");
+        assert!(!at_119.contains("due now"), "{at_119}");
+        assert!(!at_119.contains("in 2m"), "{at_119}");
+        assert!(at_119.contains("12:01:59"), "{at_119}");
+        let at_120 = format_plan(&[entry(120)], now);
+        assert!(at_120.contains("(in 2m) [persisted]"), "{at_120}");
+        assert!(!at_120.contains("(in 1m)"), "{at_120}");
+        assert!(!at_120.contains("due now"), "{at_120}");
+        assert!(at_120.contains("12:02:00"), "{at_120}");
+    }
+
     // A hook that just counts fires and records which targets fired — never touches
     // a real provider. This is how we test the loop without live rotations.
     struct CountingHook {
