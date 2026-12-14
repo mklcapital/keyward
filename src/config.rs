@@ -73,3 +73,61 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_cfg(raw: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn unitless_one_is_not_a_duration() {
+        // humantime accepts a bare "0" and rejects every other unitless number.
+        // "1" must not become 1s or 1ns, and a bad jitter must not leave the
+        // 30d interval loaded with jitter defaulted to zero.
+        let interval_only = "\
+[[target]]
+name = \"alpha\"
+provider = \"aws\"
+vault = \"v\"
+item = \"i\"
+management_item = \"m\"
+console_url = \"KEEP-FILE-BYTES\"
+
+[target.schedule]
+interval = \"1\"
+";
+        let (_dir, path) = write_cfg(interval_only);
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "got: {msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), interval_only);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("KEEP-FILE-BYTES"));
+
+        let jitter_only = "\
+[[target]]
+name = \"alpha\"
+provider = \"aws\"
+vault = \"v\"
+item = \"i\"
+management_item = \"m\"
+console_url = \"KEEP-FILE-BYTES\"
+
+[target.schedule]
+interval = \"30d\"
+jitter = \"1\"
+";
+        let (_dir, path) = write_cfg(jitter_only);
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "got: {msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), jitter_only);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("interval = \"30d\""));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("KEEP-FILE-BYTES"));
+    }
+}

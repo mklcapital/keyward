@@ -990,4 +990,91 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    /// C0 controls other than NUL, TAB, LF, and CR. Those four already have
+    /// their own cases; this locks the rest so a control byte cannot split the
+    /// signed form into a second field.
+    #[tokio::test]
+    async fn list_keys_percent_encodes_remaining_c0_controls() {
+        let user = "svc\u{01}\u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{0b}\u{0c}\u{0e}\u{0f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}root";
+        let expected_body = "Action=ListAccessKeys&UserName=svc%01%02%03%04%05%06%07%08%0B%0C%0E%0F%10%11%12%13%14%15%16%17%18%19%1A%1B%1C%1D%1E%1Froot&Version=2010-05-08";
+        let mut cred = Credential::new("AKIAEXAMPLEMGMT", "wJalrXUtnFEMI/EXAMPLEKEY");
+        cred.extra.insert("iam_user".into(), user.to_string());
+
+        let fake = FakeTransport::new(vec![FakeTransport::ok(200, &list_keys_xml(&[]))]);
+        let prov = Aws::with_transport(fake);
+        let keys = prov.list_keys(&cred).await.unwrap();
+        assert!(keys.is_empty());
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, IAM_ENDPOINT);
+        assert_eq!(req.body, expected_body);
+        assert_eq!(req.body.matches("Action=").count(), 1);
+        assert_eq!(req.body.matches("UserName=").count(), 1);
+        assert_eq!(req.body.matches("Version=").count(), 1);
+        assert!(req.body.contains("Version=2010-05-08"));
+        assert!(req.body.contains("%0B"));
+        assert!(req.body.contains("%0C"));
+        assert!(req.body.contains("%1F"));
+        assert!(!req.body.contains("%0b"));
+        assert!(!req.body.contains("%0c"));
+        assert!(!req.body.contains("%1f"));
+        assert!(req.body.bytes().all(|b| b >= 0x20), "raw control byte in body");
+        assert!(!req.body.contains(user));
+        assert!(!req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let signed = sigv4::sign_query_post(
+            IAM_ENDPOINT,
+            "iam",
+            AWS_REGION,
+            "AKIAEXAMPLEMGMT",
+            "wJalrXUtnFEMI/EXAMPLEKEY",
+            None,
+            expected_body,
+            date,
+        )
+        .unwrap();
+        let auth = req.headers.iter().find(|(k, _)| k == "authorization").unwrap().1.as_str();
+        let expect_auth = signed.iter().find(|(k, _)| k == "authorization").unwrap().1.as_str();
+        assert_eq!(auth, expect_auth);
+        let host = req.headers.iter().find(|(k, _)| k == "host").unwrap().1.as_str();
+        assert_eq!(host, "iam.amazonaws.com");
+        let amz_date = req.headers.iter().find(|(k, _)| k == "x-amz-date").unwrap().1.as_str();
+        assert_eq!(amz_date, "20260707T120000Z");
+        let headers = req.headers.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!headers.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+        assert!(headers.bytes().all(|b| b >= 0x20 || b == b'\n'));
+        assert!(!req.body.contains("DeleteAccessKey"));
+        assert!(!req.body.contains("CreateAccessKey"));
+    }
+
+    #[test]
+    fn uppercase_scheme_is_not_a_signed_host() {
+        use chrono::TimeZone;
+        let date = chrono::Utc.with_ymd_and_hms(2026, 7, 7, 12, 0, 0).unwrap();
+        let secret = "wJalrXUtnFEMI/EXAMPLEKEY";
+        for endpoint in ["HTTPS://iam.amazonaws.com/", "HTTP://sts.amazonaws.com/"] {
+            let err = sigv4::sign_query_post(
+                endpoint,
+                "iam",
+                AWS_REGION,
+                "AKIAEXAMPLEMGMT",
+                secret,
+                None,
+                "Action=ListAccessKeys&Version=2010-05-08",
+                date,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("invalid endpoint"), "got: {msg}");
+            assert!(msg.contains(endpoint), "got: {msg}");
+            assert!(!msg.contains(secret), "got: {msg}");
+            assert!(!msg.contains("AWS4-HMAC-SHA256"), "got: {msg}");
+        }
+    }
 }
