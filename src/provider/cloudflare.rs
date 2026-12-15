@@ -577,4 +577,46 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn verify_rejects_active_status_with_a_zero_width_space() {
+        // `active` plus U+200B is not the live status. A prefix or trim check
+        // would accept a token Cloudflare did not call active, then store it.
+        let raw = "RAW-ZWSP-STATUS-TOKEN";
+        let derived = Cloudflare::<ReqwestTransport>::derive_secret_access_key(raw);
+        let status = "active\u{200b}";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": true,
+                "errors": [],
+                "result": { "status": status, "id": "tok-zwsp" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let mut cred = Credential::new("tok-zwsp", &derived);
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra.insert("cf_token_value".into(), raw.into());
+
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("not active"), "{msg}");
+        assert!(msg.contains(status), "{msg}");
+        assert!(!msg.contains("status: active)"), "{msg}");
+        assert!(!msg.contains(raw), "{msg}");
+        assert!(!msg.contains(&derived), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let seen = prov.transport.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let req = &seen[0];
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.url, format!("{API_BASE}/accounts/acct-123/tokens/verify"));
+        assert_eq!(req.bearer.as_deref(), Some(raw));
+        assert_ne!(req.bearer.as_deref(), Some(derived.as_str()));
+        assert!(req.body.is_none());
+        assert!(!req.url.contains(raw), "{}", req.url);
+        assert!(!req.url.contains(&derived), "{}", req.url);
+        assert!(!req.url.contains("mgmt-token-value"), "{}", req.url);
+    }
 }

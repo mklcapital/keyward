@@ -428,4 +428,19 @@ mod tests {
         let n = run(&cfg, &path, &hook, None).await.unwrap();
         assert_eq!(n, 0);
     }
+
+    #[test]
+    fn directory_state_path_is_a_read_error_not_an_empty_plan() {
+        // A directory is not a missing file. Treating it as empty state would
+        // re-seed every target and look like the fleet had never been scheduled.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        std::fs::create_dir(&path).unwrap();
+        let err = State::load(&path).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("reading state"), "{msg}");
+        assert!(!msg.contains("parsing state"), "{msg}");
+        assert!(path.is_dir());
+        assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    }
 }
