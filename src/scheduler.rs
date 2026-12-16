@@ -428,4 +428,71 @@ mod tests {
         let n = run(&cfg, &path, &hook, None).await.unwrap();
         assert_eq!(n, 0);
     }
+
+    /// Records the service item that actually fired, so a shared name cannot
+    /// hide which credential the loop rotated.
+    struct ItemHook {
+        items: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RotateHook for ItemHook {
+        async fn fire(&self, target: &Target) -> Result<()> {
+            self.items.lock().unwrap().push(target.item.clone());
+            Ok(())
+        }
+    }
+
+    fn named_target(provider: &str, item: &str, schedule: Schedule) -> Target {
+        Target {
+            name: "shared".into(),
+            provider: provider.into(),
+            vault: "v".into(),
+            item: item.into(),
+            field_key_id: "keyID".into(),
+            field_secret: "applicationKey".into(),
+            management_item: "m".into(),
+            mgmt_field_key_id: "keyID".into(),
+            mgmt_field_secret: "applicationKey".into(),
+            key_name_prefix: "kw".into(),
+            schedule: Some(schedule),
+            recipe_recipient: None,
+            console_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_schedule_name_fires_the_later_target_on_its_interval() {
+        // Two scheduled credentials share a name. The loop has one state slot
+        // and one hook argument: the later target. Reschedule must use that
+        // target's 30d interval, not the earlier target's 1d interval.
+        let cfg = Config {
+            target: vec![
+                named_target("aws", "svc-aws", sched("1d", "0s")),
+                named_target("b2", "svc-b2", sched("30d", "0s")),
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.json");
+        let mut state = State::default();
+        state
+            .next_run
+            .insert("shared".into(), Utc::now() - chrono::Duration::seconds(1));
+        state.save(&path).unwrap();
+
+        let items = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = ItemHook { items: items.clone() };
+        let n = run(&cfg, &path, &hook, Some(1)).await.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(items.lock().unwrap().as_slice(), ["svc-b2"]);
+
+        let after = State::load(&path).unwrap();
+        assert_eq!(after.next_run.len(), 1);
+        assert!(after.last_run.contains_key("shared"));
+        assert!(
+            after.next_run["shared"] > Utc::now() + chrono::Duration::days(29),
+            "later target's 30d interval must win, got {}",
+            after.next_run["shared"]
+        );
+    }
 }
