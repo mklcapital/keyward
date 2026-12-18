@@ -34,3 +34,20 @@ pub fn get(name: &str) -> Result<Box<dyn Provider>> {
         other => anyhow::bail!("unknown provider: {other}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_name_is_case_sensitive() {
+        // "b2" and "r2" are aliases. The capitalized spellings are not,
+        // and the error must keep the caller's spelling.
+        for name in ["AWS", "B2", "R2", "Backblaze", "Cloudflare"] {
+            let Err(err) = get(name) else {
+                panic!("provider {name} was accepted");
+            };
+            assert_eq!(err.to_string(), format!("unknown provider: {name}"));
+        }
+    }
+}
