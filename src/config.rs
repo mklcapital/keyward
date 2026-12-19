@@ -73,3 +73,87 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    const TARGET: &str = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+recipe_recipient = "age1-test-recipient"
+"#;
+
+    #[test]
+    fn missing_config_fails_closed_without_inventing_targets() {
+        // A missing file must not look like an empty successful load.
+        // `rotate --all` on an invented empty config would skip every credential.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reading config"), "{msg}");
+        assert!(msg.contains("does-not-exist.toml"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn empty_config_loads_zero_targets_and_keeps_the_file() {
+        // An empty file is valid TOML with no targets. It must stay empty
+        // rather than being rewritten or treated as a parse failure that
+        // hides a later repair.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "empty.toml", b"");
+        let cfg = load(path.to_str().unwrap()).unwrap();
+        assert!(cfg.target.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
+
+    #[test]
+    fn utf8_bom_still_loads_the_named_target() {
+        // Editors sometimes save TOML with a BOM. Dropping the target would
+        // make `rotate alpha` report no match while the credential stays live.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend_from_slice(TARGET.as_bytes());
+        let path = write(dir.path(), "bom.toml", &bytes);
+        let before = std::fs::read(&path).unwrap();
+        let cfg = load(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(cfg.target.len(), 1);
+        assert_eq!(cfg.target[0].name, "alpha");
+        assert_eq!(cfg.target[0].provider, "aws");
+        assert_eq!(cfg.target[0].item, "SECRET-ITEM-DO-NOT-ECHO");
+        assert_eq!(cfg.target[0].management_item, "mgmt");
+        assert_eq!(
+            cfg.target[0].recipe_recipient.as_deref(),
+            Some("age1-test-recipient")
+        );
+        assert_eq!(cfg.target[0].field_key_id, "keyID");
+        assert_eq!(cfg.target[0].key_name_prefix, "keyward");
+    }
+
+    #[test]
+    fn invalid_utf8_config_fails_closed_and_keeps_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = b"\xff\xfe[[target]]\nname = \"SECRET-ITEM-DO-NOT-ECHO\"\n";
+        let path = write(dir.path(), "bad.toml", raw);
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reading config"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert!(!msg.contains("parsing config"), "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+}
