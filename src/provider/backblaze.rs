@@ -107,12 +107,7 @@ impl Provider for Backblaze {
             .context("B2 create_key failed")?
             .json()
             .await?;
-        let mut cred = Credential::new(
-            v["applicationKeyId"].as_str().ok_or_else(|| anyhow!("no applicationKeyId"))?,
-            v["applicationKey"].as_str().ok_or_else(|| anyhow!("no applicationKey"))?,
-        );
-        cred.extra.insert("capabilities".into(), caps.join(","));
-        Ok(cred)
+        credential_from_create_response(&v, &caps)
     }
 
     async fn verify_key(&self, cred: &Credential) -> Result<()> {
@@ -133,5 +128,54 @@ impl Provider for Backblaze {
             .error_for_status()
             .context("B2 delete_key failed")?;
         Ok(())
+    }
+}
+
+/// Parse a `b2_create_key` response into the credential keyward will store.
+/// Kept separate so a missing secret fails closed without a live B2 call.
+fn credential_from_create_response(v: &serde_json::Value, caps: &[String]) -> Result<Credential> {
+    let mut cred = Credential::new(
+        v["applicationKeyId"].as_str().ok_or_else(|| anyhow!("no applicationKeyId"))?,
+        v["applicationKey"].as_str().ok_or_else(|| anyhow!("no applicationKey"))?,
+    );
+    cred.extra.insert("capabilities".into(), caps.join(","));
+    Ok(cred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_response_without_application_key_fails_closed() {
+        // B2 returns the secret once. A body that has an id but no secret
+        // must not become a stored credential, and a decoy field must not
+        // be copied into the error.
+        let body = json!({
+            "applicationKeyId": "00keyid",
+            "keyName": "kw",
+            "applicationKeyHint": "SECRET-MARKER-b2-missing-key",
+            "capabilities": ["readFiles"]
+        });
+        let err = credential_from_create_response(&body, &["readFiles".into()]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no applicationKey"), "{msg}");
+        assert!(!msg.contains("SECRET-MARKER-b2-missing-key"), "{msg}");
+        assert!(!msg.contains("00keyid"), "{msg}");
+    }
+
+    #[test]
+    fn create_response_keeps_the_secret_and_requested_capabilities() {
+        let body = json!({
+            "applicationKeyId": "00keyid",
+            "applicationKey": "K00-secret-once",
+            "capabilities": ["deleteFiles"]
+        });
+        let cred = credential_from_create_response(&body, &["readFiles".into()]).unwrap();
+        assert_eq!(cred.key_id, "00keyid");
+        assert_eq!(cred.secret, "K00-secret-once");
+        assert_eq!(cred.extra.get("capabilities").map(String::as_str), Some("readFiles"));
+        assert!(!cred.extra.get("capabilities").unwrap().contains("deleteFiles"));
     }
 }
