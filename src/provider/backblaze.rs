@@ -39,15 +39,21 @@ impl Backblaze {
             .context("B2 authorize failed")?
             .json()
             .await?;
-        Ok(Auth {
-            token: v["authorizationToken"].as_str().unwrap_or_default().to_string(),
-            api_url: v["apiInfo"]["storageApi"]["apiUrl"]
-                .as_str()
-                .ok_or_else(|| anyhow!("B2 authorize: no storage apiUrl"))?
-                .to_string(),
-            account_id: v["accountId"].as_str().unwrap_or_default().to_string(),
-        })
+        auth_from_authorize_response(&v)
     }
+}
+
+/// Parse a `b2_authorize_account` body. A missing storage API URL must fail
+/// closed: later list/create/delete calls have nowhere safe to send the token.
+fn auth_from_authorize_response(v: &serde_json::Value) -> Result<Auth> {
+    Ok(Auth {
+        token: v["authorizationToken"].as_str().unwrap_or_default().to_string(),
+        api_url: v["apiInfo"]["storageApi"]["apiUrl"]
+            .as_str()
+            .ok_or_else(|| anyhow!("B2 authorize: no storage apiUrl"))?
+            .to_string(),
+        account_id: v["accountId"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 #[async_trait]
@@ -133,5 +139,41 @@ impl Provider for Backblaze {
             .error_for_status()
             .context("B2 delete_key failed")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn authorize_without_api_url_fails_closed_and_hides_the_token() {
+        let body = json!({
+            "accountId": "acct-1",
+            "authorizationToken": "AUTH-TOKEN-DO-NOT-LEAK",
+            "apiInfo": { "storageApi": { "downloadUrl": "https://f001.backblazeb2.com" } }
+        });
+        let err = match auth_from_authorize_response(&body) {
+            Ok(_) => panic!("missing apiUrl must fail closed"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no storage apiUrl"), "{msg}");
+        assert!(!msg.contains("AUTH-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("acct-1"), "{msg}");
+    }
+
+    #[test]
+    fn authorize_keeps_the_storage_api_url() {
+        let body = json!({
+            "accountId": "acct-1",
+            "authorizationToken": "AUTH-TOKEN-DO-NOT-LEAK",
+            "apiInfo": { "storageApi": { "apiUrl": "https://api001.backblazeb2.com" } }
+        });
+        let auth = auth_from_authorize_response(&body).unwrap();
+        assert_eq!(auth.api_url, "https://api001.backblazeb2.com");
+        assert_eq!(auth.account_id, "acct-1");
+        assert_eq!(auth.token, "AUTH-TOKEN-DO-NOT-LEAK");
     }
 }

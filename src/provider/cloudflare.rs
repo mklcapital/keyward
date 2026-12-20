@@ -571,6 +571,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_success_false_fails_closed_and_hides_token_material() {
+        // Cloudflare reports logical failures as HTTP 200. Treating that as an
+        // empty key list would hide the token being rotated and drop its scope.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": false,
+                "errors": [{ "code": 1001, "message": "invalid list" }],
+                "result": [{
+                    "id": "tok-should-not-list",
+                    "name": "FROM-RESPONSE",
+                    "value": "RAW-LIST-TOKEN-DO-NOT-LEAK",
+                    "policies": [{ "effect": "allow" }]
+                }]
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.list_keys(&mgmt()).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cloudflare list tokens"), "got: {msg}");
+        assert!(msg.contains("[1001] invalid list"), "got: {msg}");
+        assert!(!msg.contains("HTTP 200"), "got: {msg}");
+        assert!(!msg.contains("tok-should-not-list"), "got: {msg}");
+        assert!(!msg.contains("RAW-LIST-TOKEN-DO-NOT-LEAK"), "got: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "got: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        assert!(!req.url.contains("RAW-LIST-TOKEN-DO-NOT-LEAK"));
+    }
+
+    #[tokio::test]
+    async fn revoke_success_false_fails_closed_and_hides_token_material() {
+        // A 200 with success:false means the old token was not deleted.
+        // Reporting success would leave the previous credential live.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            200,
+            json!({
+                "success": false,
+                "errors": [{ "code": 1002, "message": "token still active" }],
+                "result": {
+                    "id": "tok-old",
+                    "value": "RAW-REVOKE-TOKEN-DO-NOT-LEAK"
+                }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "tok-old").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cloudflare revoke token"), "got: {msg}");
+        assert!(msg.contains("[1002] token still active"), "got: {msg}");
+        assert!(!msg.contains("HTTP 200"), "got: {msg}");
+        assert!(!msg.contains("RAW-REVOKE-TOKEN-DO-NOT-LEAK"), "got: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "got: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "DELETE");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/tok-old"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+    }
+
+    #[tokio::test]
     async fn transport_failure_propagates() {
         let fake = FakeTransport::new(vec![Err("connection reset".into())]);
         let prov = Cloudflare::with_transport(fake);
