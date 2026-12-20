@@ -73,3 +73,50 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_table_is_rejected_and_does_not_become_an_empty_config() {
+        // `[target]` is a table, not an array of tables. Loading it as zero
+        // targets would make `rotate --all` succeed while rotating nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.toml");
+        let raw = r#"
+[target]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn numeric_target_name_fails_closed_without_echoing_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("numeric-name.toml");
+        let raw = r#"
+[[target]]
+name = 7
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}

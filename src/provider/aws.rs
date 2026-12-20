@@ -976,6 +976,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_http_403_fails_closed_and_does_not_delete() {
+        // A refused deactivation must not look like a successful revoke.
+        // The old key would otherwise stay Active while rotation reports done.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            403,
+            &error_xml(
+                "AccessDenied",
+                "User is not authorized to perform iam:UpdateAccessKey",
+            ),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "AKIAOLD").await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("HTTP 403"), "got: {chain}");
+        assert!(chain.contains("AccessDenied"), "got: {chain}");
+        assert!(chain.contains("deactivating old IAM key AKIAOLD"), "got: {chain}");
+        assert!(
+            !chain.contains("wJalrXUtnFEMI/EXAMPLEKEY"),
+            "signing secret leaked: {chain}"
+        );
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].body.contains("Action=UpdateAccessKey"), "got: {}", seen[0].body);
+        assert!(seen[0].body.contains("Status=Inactive"), "got: {}", seen[0].body);
+        assert!(seen[0].body.contains("AccessKeyId=AKIAOLD"), "got: {}", seen[0].body);
+        assert!(
+            !seen[0].body.contains("DeleteAccessKey"),
+            "a failed revoke must not fall through to delete"
+        );
+        assert!(
+            !seen[0].body.contains("wJalrXUtnFEMI/EXAMPLEKEY"),
+            "signing secret must not be a form field"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_target_user_is_a_clear_error() {
         let fake = FakeTransport::new(vec![]); // no request should be made
         let prov = Aws::with_transport(fake);
