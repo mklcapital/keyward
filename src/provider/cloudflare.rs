@@ -577,4 +577,51 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn verify_http_403_fails_closed_and_hides_token_material() {
+        // A refused verify must not accept the new token. The raw value, its
+        // derived S3 secret, and the management token must stay out of the error.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            403,
+            json!({
+                "success": false,
+                "errors": [{ "code": 1000, "message": "Invalid API Token" }],
+                "result": { "id": "tok", "status": "active", "value": "RAW-VERIFY-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+
+        let mut cred = Credential::new("tok", "derived-s3-secret-do-not-leak");
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra
+            .insert("cf_token_value".into(), "RAW-VERIFY-TOKEN-DO-NOT-LEAK".into());
+
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("HTTP 403"), "got: {chain}");
+        assert!(chain.contains("[1000] Invalid API Token"), "got: {chain}");
+        assert!(
+            chain.contains("new R2 token failed verification"),
+            "got: {chain}"
+        );
+        assert!(
+            !chain.contains("RAW-VERIFY-TOKEN-DO-NOT-LEAK"),
+            "raw token leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("derived-s3-secret-do-not-leak"),
+            "derived secret leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("mgmt-token-value"),
+            "management token leaked: {chain}"
+        );
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/verify"));
+        assert_eq!(req.bearer.as_deref(), Some("RAW-VERIFY-TOKEN-DO-NOT-LEAK"));
+        assert!(!req.url.contains("RAW-VERIFY-TOKEN-DO-NOT-LEAK"));
+    }
 }
