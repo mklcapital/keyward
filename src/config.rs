@@ -73,3 +73,30 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_management_item_fails_closed_without_echoing_the_service_item() {
+        // `management_item` is required. Defaulting it to the service item would
+        // rotate with the credential that is about to be revoked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-mgmt.toml");
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("management_item"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}

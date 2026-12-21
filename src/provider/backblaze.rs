@@ -107,12 +107,7 @@ impl Provider for Backblaze {
             .context("B2 create_key failed")?
             .json()
             .await?;
-        let mut cred = Credential::new(
-            v["applicationKeyId"].as_str().ok_or_else(|| anyhow!("no applicationKeyId"))?,
-            v["applicationKey"].as_str().ok_or_else(|| anyhow!("no applicationKey"))?,
-        );
-        cred.extra.insert("capabilities".into(), caps.join(","));
-        Ok(cred)
+        credential_from_create_response(&v, &caps)
     }
 
     async fn verify_key(&self, cred: &Credential) -> Result<()> {
@@ -133,5 +128,40 @@ impl Provider for Backblaze {
             .error_for_status()
             .context("B2 delete_key failed")?;
         Ok(())
+    }
+}
+
+/// Parse a `b2_create_key` body. A missing key id must fail closed: storing a
+/// secret with no id would leave the old key live and the new one unusable.
+fn credential_from_create_response(v: &serde_json::Value, caps: &[String]) -> Result<Credential> {
+    let mut cred = Credential::new(
+        v["applicationKeyId"].as_str().ok_or_else(|| anyhow!("no applicationKeyId"))?,
+        v["applicationKey"].as_str().ok_or_else(|| anyhow!("no applicationKey"))?,
+    );
+    cred.extra.insert("capabilities".into(), caps.join(","));
+    Ok(cred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_without_application_key_id_fails_closed_and_hides_the_secret() {
+        let body = json!({
+            "applicationKey": "CREATE-SECRET-DO-NOT-LEAK",
+            "capabilities": ["deleteFiles"],
+            "keyName": "FROM-RESPONSE"
+        });
+        let err = match credential_from_create_response(&body, &["readFiles".into()]) {
+            Ok(_) => panic!("missing applicationKeyId must fail closed"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no applicationKeyId"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("deleteFiles"), "{msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "{msg}");
     }
 }

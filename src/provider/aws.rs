@@ -985,6 +985,92 @@ mod tests {
         assert!(err.to_string().contains("iam_user"), "got: {err}");
     }
 
+    #[tokio::test]
+    async fn create_http_403_fails_closed_and_hides_secrets() {
+        // A refused mint must not look like a successful rotation. The error
+        // body can echo a SecretAccessKey; that value must not leave the parser.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(
+                403,
+                &error_xml(
+                    "AccessDenied",
+                    "User is not authorized to perform iam:CreateAccessKey",
+                )
+                .replace(
+                    "</Error>",
+                    "<SecretAccessKey>CREATE-SECRET-DO-NOT-LEAK</SecretAccessKey></Error>",
+                ),
+            ),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("HTTP 403"), "got: {chain}");
+        assert!(chain.contains("AccessDenied"), "got: {chain}");
+        assert!(chain.contains("minting new IAM access key"), "got: {chain}");
+        assert!(
+            !chain.contains("wJalrXUtnFEMI/EXAMPLEKEY"),
+            "signing secret leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("CREATE-SECRET-DO-NOT-LEAK"),
+            "response secret leaked: {chain}"
+        );
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create; a 403 must not mint");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"), "got: {}", seen[0].body);
+        assert!(seen[1].body.contains("Action=CreateAccessKey"), "got: {}", seen[1].body);
+        assert!(
+            !seen.iter().any(|r| r.body.contains("DeleteAccessKey")),
+            "a failed create must not delete a live key"
+        );
+        assert!(
+            !seen.iter().any(|r| r.body.contains("wJalrXUtnFEMI/EXAMPLEKEY")),
+            "signing secret must not be a form field"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_http_403_fails_closed_and_hides_the_new_secret() {
+        // STS refusing the new key must fail verification before the
+        // orchestrator stores it or deactivates the old key.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            403,
+            &error_xml("InvalidClientTokenId", "The security token included in the request is invalid")
+                .replace("</Error>", "<Arn>arn:aws:iam::123456789012:user/svc-backups</Arn></Error>"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov
+            .verify_key(&Credential::new("AKIANEW", "NEW-SECRET-DO-NOT-ECHO"))
+            .await
+            .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("HTTP 403"), "got: {chain}");
+        assert!(chain.contains("InvalidClientTokenId"), "got: {chain}");
+        assert!(
+            chain.contains("new IAM key failed verification"),
+            "got: {chain}"
+        );
+        assert!(
+            !chain.contains("NEW-SECRET-DO-NOT-ECHO"),
+            "new secret leaked: {chain}"
+        );
+        assert!(
+            !chain.contains("arn:aws:iam::123456789012:user/svc-backups"),
+            "error body Arn leaked: {chain}"
+        );
+
+        let req = prov.transport.last();
+        assert_eq!(req.url, STS_ENDPOINT);
+        assert!(req.body.contains("Action=GetCallerIdentity"), "got: {}", req.body);
+        assert!(
+            !req.body.contains("NEW-SECRET-DO-NOT-ECHO"),
+            "new secret must not be a form field"
+        );
+    }
+
     #[test]
     fn xml_list_parsing_handles_empty_metadata() {
         // A user with no keys → empty vec, no panic.
