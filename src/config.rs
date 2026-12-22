@@ -73,3 +73,112 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn missing_vault_fails_closed_without_echoing_the_service_item() {
+        // A missing vault must not invent a store location. Reading or writing
+        // the wrong vault would rotate a credential the operator did not name.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            "vault",
+        );
+    }
+
+    #[test]
+    fn missing_item_fails_closed_without_echoing_the_management_item() {
+        // The service item is the credential that gets overwritten. Defaulting
+        // it would mint into an unnamed 1Password item.
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+management_item = "SECRET-ITEM-DO-NOT-ECHO"
+"#;
+        assert_parse_fails_closed(raw, "item");
+    }
+
+    #[test]
+    fn missing_name_fails_closed_without_echoing_the_service_item() {
+        // The target name is how rotate and the scheduler address a credential.
+        // An unnamed target must not load under a generated label.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            "name",
+        );
+    }
+
+    #[test]
+    fn omitted_jitter_defaults_to_zero_and_custom_fields_load() {
+        // A schedule with only an interval must not invent jitter. Custom
+        // 1Password field names must load as written so rotation reads the
+        // fields the operator configured, not the B2 defaults.
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "cloudflare"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+field_key_id = "access_key_id"
+field_secret = "secret_access_key"
+management_item = "mgmt"
+mgmt_field_key_id = "mgmt_id"
+mgmt_field_secret = "mgmt_secret"
+key_name_prefix = "custom-prefix"
+
+[target.schedule]
+interval = "30d"
+"#;
+        let (_dir, path) = write_config(raw);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.target.len(), 1);
+        let t = &cfg.target[0];
+        assert_eq!(t.name, "alpha");
+        assert_eq!(t.provider, "cloudflare");
+        assert_eq!(t.vault, "Personal");
+        assert_eq!(t.item, "SECRET-ITEM-DO-NOT-ECHO");
+        assert_eq!(t.field_key_id, "access_key_id");
+        assert_eq!(t.field_secret, "secret_access_key");
+        assert_eq!(t.management_item, "mgmt");
+        assert_eq!(t.mgmt_field_key_id, "mgmt_id");
+        assert_eq!(t.mgmt_field_secret, "mgmt_secret");
+        assert_eq!(t.key_name_prefix, "custom-prefix");
+        let sched = t.schedule.as_ref().expect("schedule");
+        assert_eq!(sched.interval, std::time::Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(sched.jitter, std::time::Duration::ZERO);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}

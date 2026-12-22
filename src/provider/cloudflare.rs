@@ -577,4 +577,41 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn create_http_403_fails_closed_and_hides_token_material() {
+        // A refused mint must not store a token. The error body can echo the
+        // raw value; that value, its S3 digest, and the management token must
+        // stay out of the error.
+        let token = "RAW-CREATE-TOKEN-DO-NOT-LEAK";
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(token);
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            403,
+            json!({
+                "success": false,
+                "errors": [{ "code": 1000, "message": "Unauthorized to create tokens" }],
+                "result": { "id": "tok-new", "value": token, "name": "FROM-RESPONSE" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw-403", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 403"), "got: {msg}");
+        assert!(msg.contains("[1000] Unauthorized to create tokens"), "got: {msg}");
+        assert!(msg.contains("cloudflare create token"), "got: {msg}");
+        assert!(!msg.contains(token), "raw token leaked: {msg}");
+        assert!(!msg.contains(&digest), "digest leaked: {msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "response name leaked: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "management token leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.unwrap().to_string();
+        assert!(body.contains("kw-403"), "requested name missing: {body}");
+        assert!(!body.contains(token), "token in body: {body}");
+        assert!(!body.contains(&digest), "digest in body: {body}");
+        assert!(!req.url.contains(token), "token in url: {}", req.url);
+    }
 }
