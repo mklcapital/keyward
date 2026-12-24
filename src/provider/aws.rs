@@ -990,4 +990,61 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn create_http_500_fails_closed_and_hides_secret_material() {
+        // A provider outage after a successful list must not mint. Treating
+        // HTTP 500 as success could store an unusable key or leak a secret
+        // that the error body echoed.
+        let leaked = "CREATE-SECRET-DO-NOT-LEAK";
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(
+                500,
+                &format!(
+                    "{}<SecretAccessKey>{leaked}</SecretAccessKey>",
+                    error_xml("InternalError", "IAM unavailable")
+                ),
+            ),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("InternalError"), "got: {msg}");
+        assert!(msg.contains("minting new IAM access key"), "got: {msg}");
+        assert!(!msg.contains(leaked), "create secret leaked: {msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "signing secret leaked: {msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create only");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains(leaked)));
+    }
+
+    #[tokio::test]
+    async fn revoke_http_500_fails_closed_and_does_not_delete() {
+        // Revoke is a deactivation. An HTTP 500 must not look like success,
+        // and it must not fall through to DeleteAccessKey.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            500,
+            &error_xml("InternalError", "could not update access key"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "AKIAOLD").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("InternalError"), "got: {msg}");
+        assert!(msg.contains("deactivating old IAM key AKIAOLD"), "got: {msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "signing secret leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert!(req.body.contains("Action=UpdateAccessKey"), "got: {}", req.body);
+        assert!(req.body.contains("Status=Inactive"));
+        assert!(req.body.contains("AccessKeyId=AKIAOLD"));
+        assert!(!req.body.contains("DeleteAccessKey"), "revoke must NOT delete");
+        assert!(!req.body.contains("wJalrXUtnFEMI/EXAMPLEKEY"));
+    }
 }
