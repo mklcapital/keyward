@@ -73,3 +73,128 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn numeric_secret_fields_and_prefix_fail_closed() {
+        // A coerced 1Password field name would read or overwrite the wrong
+        // secret. A coerced key-name prefix would mint under the wrong label.
+        let cases = [
+            (
+                "field_secret",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+field_secret = 7
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "mgmt_field_key_id",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_key_id = 7
+"#,
+            ),
+            (
+                "mgmt_field_secret",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_secret = 7
+"#,
+            ),
+            (
+                "key_name_prefix",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+key_name_prefix = 7
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn numeric_recipe_fields_and_interval_fail_closed() {
+        // A numeric recipient must not load as a seal target. A bare interval
+        // number must not become a duration the scheduler will fire on.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+recipe_recipient = 7
+"#,
+            "recipe_recipient",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+console_url = 7
+"#,
+            "console_url",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+
+[target.schedule]
+interval = 30
+"#,
+            "interval",
+        );
+    }
+}
