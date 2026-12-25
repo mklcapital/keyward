@@ -73,3 +73,90 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn boolean_identity_fields_fail_closed() {
+        // A coerced boolean would rotate the wrong vault item or provider.
+        // The item name must stay out of the parse error.
+        let cases = [
+            (
+                "name",
+                r#"
+[[target]]
+name = true
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "provider",
+                r#"
+[[target]]
+name = "alpha"
+provider = true
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "vault",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = true
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn numeric_jitter_fails_closed() {
+        // A bare jitter number must not become a duration the scheduler
+        // will apply. The item name must stay out of the parse error.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+
+[target.schedule]
+interval = "30d"
+jitter = 36
+"#,
+            "jitter",
+        );
+    }
+}
