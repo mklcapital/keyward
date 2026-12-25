@@ -990,4 +990,69 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn verify_http_500_fails_closed_and_hides_secret_material() {
+        // An STS outage must not look like a live key. The error body can
+        // echo an Arn; that value and the new secret must stay out of the error.
+        let leaked_arn = "arn:aws:iam::123456789012:user/LEAKED-ARN-DO-NOT-ECHO";
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            500,
+            &format!(
+                "{}<Arn>{leaked_arn}</Arn>",
+                error_xml("InternalError", "STS unavailable")
+            ),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov
+            .verify_key(&Credential::new("AKIANEW", "NEW-SECRET-DO-NOT-ECHO"))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("InternalError"), "got: {msg}");
+        assert!(msg.contains("new IAM key failed verification"), "got: {msg}");
+        assert!(!msg.contains("NEW-SECRET-DO-NOT-ECHO"), "new secret leaked: {msg}");
+        assert!(!msg.contains(leaked_arn), "arn leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.url, STS_ENDPOINT);
+        assert!(req.body.contains("Action=GetCallerIdentity"));
+        assert!(!req.body.contains("NEW-SECRET-DO-NOT-ECHO"));
+        assert!(!req.headers.iter().any(|(_, v)| v.contains("NEW-SECRET-DO-NOT-ECHO")));
+    }
+
+    #[tokio::test]
+    async fn make_room_delete_http_500_does_not_mint() {
+        // If the stale inactive key cannot be deleted, minting a third key
+        // would hit IAM's 2-key cap or, worse, proceed after a partial failure.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                &list_keys_xml(&[
+                    ("AKIAACTIVE", "Active", "2026-06-01T00:00:00Z"),
+                    ("AKIASTALE", "Inactive", "2026-01-01T00:00:00Z"),
+                ]),
+            ),
+            FakeTransport::ok(500, &error_xml("InternalError", "could not delete access key")),
+            FakeTransport::ok(200, &create_key_xml("AKIANEW", "CREATE-SECRET-DO-NOT-LEAK")),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("InternalError"), "got: {msg}");
+        assert!(msg.contains("deleting stale inactive key AKIASTALE"), "got: {msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "create secret leaked: {msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "signing secret leaked: {msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then delete only");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=DeleteAccessKey"));
+        assert!(seen[1].body.contains("AccessKeyId=AKIASTALE"));
+        assert!(!seen[1].body.contains("AKIAACTIVE"), "must never delete the Active key");
+        assert!(!seen.iter().any(|r| r.body.contains("Action=CreateAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("CREATE-SECRET-DO-NOT-LEAK")));
+    }
 }

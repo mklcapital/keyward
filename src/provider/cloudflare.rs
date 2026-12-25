@@ -577,4 +577,92 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn list_http_500_fails_closed_and_hides_token_material() {
+        // A list outage must not look like an empty or successful token list.
+        // The error body can echo a token name; that value and the management
+        // token must stay out of the error.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            500,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Cloudflare unavailable" }],
+                "result": [{ "id": "tok-should-not-list", "name": "RAW-LIST-TOKEN-DO-NOT-LEAK" }]
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.list_keys(&mgmt()).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("[1000] Cloudflare unavailable"), "got: {msg}");
+        assert!(msg.contains("cloudflare list tokens"), "got: {msg}");
+        assert!(!msg.contains("tok-should-not-list"), "listed id leaked: {msg}");
+        assert!(!msg.contains("RAW-LIST-TOKEN-DO-NOT-LEAK"), "listed name leaked: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "management token leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+    }
+
+    #[tokio::test]
+    async fn verify_http_500_fails_closed_and_hides_token_material() {
+        // Verify must not accept an outage just because the body says active.
+        let token = "RAW-VERIFY-TOKEN-DO-NOT-LEAK";
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key(token);
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            500,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Cloudflare unavailable" }],
+                "result": { "id": "tok", "status": "active", "value": token }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let mut cred = Credential::new("tok", digest.clone());
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra.insert("cf_token_value".into(), token.into());
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("[1000] Cloudflare unavailable"), "got: {msg}");
+        assert!(msg.contains("cloudflare verify token"), "got: {msg}");
+        assert!(!msg.contains(token), "raw token leaked: {msg}");
+        assert!(!msg.contains(&digest), "digest leaked: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "management token leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/verify"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some(token));
+        assert!(!req.url.contains(token), "token in url: {}", req.url);
+    }
+
+    #[tokio::test]
+    async fn revoke_http_500_fails_closed_and_hides_token_material() {
+        // A revoke outage must not look like the old token is gone.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            500,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Cloudflare unavailable" }],
+                "result": { "id": "tok-old", "value": "RAW-REVOKE-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "tok-old").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "got: {msg}");
+        assert!(msg.contains("[1000] Cloudflare unavailable"), "got: {msg}");
+        assert!(msg.contains("cloudflare revoke token"), "got: {msg}");
+        assert!(!msg.contains("RAW-REVOKE-TOKEN-DO-NOT-LEAK"), "raw token leaked: {msg}");
+        assert!(!msg.contains("mgmt-token-value"), "management token leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "DELETE");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/tok-old"), "got: {}", req.url);
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        assert!(req.body.is_none());
+    }
 }
