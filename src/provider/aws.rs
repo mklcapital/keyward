@@ -990,4 +990,52 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    #[tokio::test]
+    async fn create_http_300_fails_closed_and_hides_secret_material() {
+        // A redirect must not mint. The body can carry the one-time secret;
+        // that value and the signing secret must stay out of the error.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(300, &create_key_xml("AKIANEW", "CREATE-SECRET-DO-NOT-LEAK")),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 300"), "got: {msg}");
+        assert!(msg.contains("minting new IAM access key"), "got: {msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "create secret leaked: {msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "signing secret leaked: {msg}");
+        assert!(!msg.contains("AKIANEW"), "new key id leaked: {msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create only");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("CREATE-SECRET-DO-NOT-LEAK")));
+    }
+
+    #[tokio::test]
+    async fn revoke_http_300_fails_closed_and_does_not_delete() {
+        // A redirect must not look like the old key was deactivated.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            300,
+            &error_xml("AccessDenied", "redirect refused"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "AKIAOLD").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 300"), "got: {msg}");
+        assert!(msg.contains("AccessDenied"), "got: {msg}");
+        assert!(msg.contains("deactivating old IAM key AKIAOLD"), "got: {msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "signing secret leaked: {msg}");
+
+        let req = prov.transport.last();
+        assert!(req.body.contains("Action=UpdateAccessKey"), "got: {}", req.body);
+        assert!(req.body.contains("Status=Inactive"));
+        assert!(req.body.contains("AccessKeyId=AKIAOLD"));
+        assert!(!req.body.contains("DeleteAccessKey"), "revoke must NOT delete");
+        assert_eq!(prov.transport.seen().len(), 1);
+    }
 }

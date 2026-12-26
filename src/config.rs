@@ -73,3 +73,195 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn boolean_item_fields_fail_closed() {
+        // A coerced boolean would rotate or read the wrong 1Password item.
+        // The item name must stay out of the parse error.
+        let cases = [
+            (
+                "item",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = true
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "management_item",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = true
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn array_identity_fields_fail_closed() {
+        // An array must not become a target name or item path.
+        let cases = [
+            (
+                "name",
+                r#"
+[[target]]
+name = ["alpha"]
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "item",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = ["not-a-string"]
+management_item = "SECRET-ITEM-DO-NOT-ECHO"
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn boolean_store_field_names_fail_closed() {
+        // A coerced field name would read or write the wrong 1Password field.
+        let cases = [
+            (
+                "field_key_id",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_key_id = true
+"#,
+            ),
+            (
+                "field_secret",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_secret = true
+"#,
+            ),
+            (
+                "key_name_prefix",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+key_name_prefix = true
+"#,
+            ),
+            (
+                "mgmt_field_key_id",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_key_id = true
+"#,
+            ),
+            (
+                "mgmt_field_secret",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_secret = true
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn boolean_schedule_durations_fail_closed() {
+        // A boolean interval or jitter must not become a duration the
+        // scheduler will apply. The item name must stay out of the error.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+
+[target.schedule]
+interval = true
+"#,
+            "interval",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+
+[target.schedule]
+interval = "30d"
+jitter = true
+"#,
+            "jitter",
+        );
+    }
+}
