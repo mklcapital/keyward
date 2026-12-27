@@ -73,3 +73,140 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn array_provider_vault_and_management_item_fail_closed() {
+        // An array must not become a provider name, vault, or management item.
+        // The service item stays out of the parse error.
+        let cases = [
+            (
+                "provider",
+                r#"
+[[target]]
+name = "alpha"
+provider = ["aws"]
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "vault",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = ["Personal"]
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            ),
+            (
+                "management_item",
+                r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = ["mgmt"]
+"#,
+            ),
+        ];
+        for (field, raw) in cases {
+            assert_parse_fails_closed(raw, field);
+        }
+    }
+
+    #[test]
+    fn boolean_recipe_fields_and_string_schedule_fail_closed() {
+        // A boolean recipient or console URL must not be coerced into a seal
+        // target. A bare schedule string must not become an interval.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+recipe_recipient = true
+"#,
+            "recipe_recipient",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+console_url = true
+"#,
+            "console_url",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+schedule = "30d"
+"#,
+            "schedule",
+        );
+    }
+
+    #[test]
+    fn array_store_field_names_fail_closed() {
+        // An array field name would read or write the wrong 1Password field.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_key_id = ["keyID"]
+"#,
+            "field_key_id",
+        );
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_secret = ["applicationKey"]
+"#,
+            "field_secret",
+        );
+    }
+}
