@@ -990,4 +990,85 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    fn leaked_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+             <Message>{message}</Message></Error>\
+             <SecretAccessKey>CREATE-SECRET-DO-NOT-LEAK</SecretAccessKey>\
+             <AccessKeyId>AKIANEW</AccessKeyId></ErrorResponse>"
+        )
+    }
+
+    #[tokio::test]
+    async fn create_key_http_400_fails_closed_without_leaking() {
+        // A 400 on mint must not be treated as a created key, and the error
+        // must not echo a secret sitting outside Code/Message.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(400, &leaked_error_xml("ValidationError", "bad create")),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 400"), "{msg}");
+        assert!(msg.contains("ValidationError"), "{msg}");
+        assert!(msg.contains("minting new IAM access key"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("AKIANEW"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+    }
+
+    #[tokio::test]
+    async fn revoke_http_400_fails_closed_without_deleting() {
+        // A 400 on deactivate must fail closed and must not fall through to delete.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            400,
+            &leaked_error_xml("ValidationError", "bad update"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "AKIAOLD").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 400"), "{msg}");
+        assert!(msg.contains("ValidationError"), "{msg}");
+        assert!(msg.contains("deactivating old IAM key AKIAOLD"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].body.contains("Action=UpdateAccessKey"));
+        assert!(seen[0].body.contains("Status=Inactive"));
+        assert!(seen[0].body.contains("AccessKeyId=AKIAOLD"));
+        assert!(!seen[0].body.contains("DeleteAccessKey"));
+    }
+
+    #[tokio::test]
+    async fn create_key_list_http_400_does_not_mint() {
+        // If the make-room list fails, rotation must not mint a replacement.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            400,
+            &leaked_error_xml("ValidationError", "bad list"),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 400"), "{msg}");
+        assert!(msg.contains("ValidationError"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("AKIANEW"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1, "list only");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=CreateAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+    }
 }
