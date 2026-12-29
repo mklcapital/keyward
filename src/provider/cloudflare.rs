@@ -577,4 +577,39 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn create_http_401_fails_closed_without_leaking() {
+        // A 401 must not mint, even if the body also carries a token value.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            401,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Unauthorized to create tokens" }],
+                "result": { "id": "tok-new", "value": "RAW-CREATE-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401"), "{msg}");
+        assert!(msg.contains("Unauthorized to create tokens"), "{msg}");
+        assert!(msg.contains("cloudflare create token"), "{msg}");
+        assert!(!msg.contains("RAW-CREATE-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(
+            !msg.contains(&Cloudflare::<ReqwestTransport>::derive_secret_access_key(
+                "RAW-CREATE-TOKEN-DO-NOT-LEAK"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        let body = req.body.expect("create body");
+        assert!(!body.to_string().contains("RAW-CREATE-TOKEN-DO-NOT-LEAK"));
+        assert!(!body.to_string().contains("mgmt-token-value"));
+    }
 }
