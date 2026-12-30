@@ -577,4 +577,68 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn list_http_401_fails_closed_without_leaking() {
+        // A 401 must not parse as a token list, even if the body says success.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            401,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Unauthorized to list tokens" }],
+                "result": [{ "id": "tok-should-not-list", "name": "LISTED-NAME-DO-NOT-LEAK", "value": "RAW-LIST-TOKEN-DO-NOT-LEAK" }]
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.list_keys(&mgmt()).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401"), "{msg}");
+        assert!(msg.contains("Unauthorized to list tokens"), "{msg}");
+        assert!(msg.contains("cloudflare list tokens"), "{msg}");
+        assert!(!msg.contains("tok-should-not-list"), "{msg}");
+        assert!(!msg.contains("LISTED-NAME-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("RAW-LIST-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+    }
+
+    #[tokio::test]
+    async fn verify_http_401_fails_closed_without_leaking() {
+        // A 401 must not count as an active token, even if the body says so.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            401,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Invalid API Token" }],
+                "result": { "id": "tok", "status": "active", "value": "RAW-VERIFY-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let mut cred = Credential::new("tok", "s3-secret");
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra.insert("cf_token_value".into(), "RAW-VERIFY-TOKEN-DO-NOT-LEAK".into());
+
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401"), "{msg}");
+        assert!(msg.contains("Invalid API Token"), "{msg}");
+        assert!(msg.contains("cloudflare verify token"), "{msg}");
+        assert!(!msg.contains("RAW-VERIFY-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(
+            !msg.contains(&Cloudflare::<ReqwestTransport>::derive_secret_access_key(
+                "RAW-VERIFY-TOKEN-DO-NOT-LEAK"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/verify"));
+        assert_eq!(req.bearer.as_deref(), Some("RAW-VERIFY-TOKEN-DO-NOT-LEAK"));
+    }
 }
