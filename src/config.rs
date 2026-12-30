@@ -73,3 +73,70 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn datetime_float_and_inline_table_identity_fields_fail_closed() {
+        // Vault, item, and provider select which credential is rotated.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = 1979-05-27T07:32:00Z
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            "vault",
+        );
+        // Float errors can quote the invalid value; keep the secret marker
+        // on management_item, not on item.
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = 1.5
+management_item = "SECRET-ITEM-DO-NOT-ECHO"
+"#;
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("item"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = { name = "aws" }
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+"#,
+            "provider",
+        );
+    }
+}
