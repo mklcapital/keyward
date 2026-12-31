@@ -990,4 +990,48 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    fn leaked_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+             <Message>{message}</Message></Error>\
+             <SecretAccessKey>CREATE-SECRET-DO-NOT-LEAK</SecretAccessKey>\
+             <AccessKeyId>AKIANEW</AccessKeyId>\
+             <Arn>LEAKED-ARN-DO-NOT-ECHO</Arn></ErrorResponse>"
+        )
+    }
+
+    #[tokio::test]
+    async fn make_room_delete_http_401_does_not_mint() {
+        // A 401 while deleting the stale inactive key must not mint a third
+        // key, and must not treat the error body as a created credential.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(
+                200,
+                &list_keys_xml(&[
+                    ("AKIAACTIVE", "Active", "2026-06-01T00:00:00Z"),
+                    ("AKIASTALE", "Inactive", "2026-01-01T00:00:00Z"),
+                ]),
+            ),
+            FakeTransport::ok(401, &leaked_error_xml("InvalidClientTokenId", "bad management key")),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401"), "{msg}");
+        assert!(msg.contains("InvalidClientTokenId"), "{msg}");
+        assert!(msg.contains("deleting stale inactive key AKIASTALE"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("AKIANEW"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then delete");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=DeleteAccessKey"));
+        assert!(seen[1].body.contains("AccessKeyId=AKIASTALE"));
+        assert!(!seen[1].body.contains("AKIAACTIVE"), "must never delete the Active key");
+        assert!(!seen.iter().any(|r| r.body.contains("Action=CreateAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("CREATE-SECRET-DO-NOT-LEAK")));
+    }
 }

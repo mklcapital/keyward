@@ -577,4 +577,37 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn revoke_http_401_fails_closed_without_leaking() {
+        // A 401 must not count as a deleted token, even if the body says success.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            401,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Unauthorized to delete tokens" }],
+                "result": { "id": "tok-old", "value": "RAW-REVOKE-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.revoke_key(&mgmt(), "tok-old").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 401"), "{msg}");
+        assert!(msg.contains("Unauthorized to delete tokens"), "{msg}");
+        assert!(msg.contains("cloudflare revoke token"), "{msg}");
+        assert!(!msg.contains("RAW-REVOKE-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(
+            !msg.contains(&Cloudflare::<ReqwestTransport>::derive_secret_access_key(
+                "RAW-REVOKE-TOKEN-DO-NOT-LEAK"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "DELETE");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/tok-old"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        assert!(req.body.is_none());
+    }
 }
