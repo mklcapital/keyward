@@ -990,4 +990,38 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    fn leaked_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+             <Message>{message}</Message></Error>\
+             <SecretAccessKey>CREATE-SECRET-DO-NOT-LEAK</SecretAccessKey>\
+             <AccessKeyId>AKIANEW</AccessKeyId>\
+             <Arn>LEAKED-ARN-DO-NOT-ECHO</Arn></ErrorResponse>"
+        )
+    }
+
+    #[tokio::test]
+    async fn list_http_404_during_create_does_not_mint() {
+        // A missing IAM user must not be treated as "zero keys, safe to mint".
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            404,
+            &leaked_error_xml("NoSuchEntity", "The user with name svc-backups cannot be found."),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("NoSuchEntity"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("AKIANEW"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 1, "list only");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=CreateAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("CREATE-SECRET-DO-NOT-LEAK")));
+    }
 }
