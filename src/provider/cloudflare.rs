@@ -577,4 +577,33 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn list_http_404_fails_closed_without_leaking() {
+        // A 404 must not count as an empty token list, even if the body looks successful.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            404,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Account not found" }],
+                "result": [{ "id": "tok-listed", "name": "ADMIN-TOKEN-NAME", "value": "RAW-LIST-TOKEN-DO-NOT-LEAK" }]
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.list_keys(&mgmt()).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("Account not found"), "{msg}");
+        assert!(msg.contains("cloudflare list tokens"), "{msg}");
+        assert!(!msg.contains("RAW-LIST-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("ADMIN-TOKEN-NAME"), "{msg}");
+        assert!(!msg.contains("tok-listed"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+        assert!(req.body.is_none());
+    }
 }
