@@ -990,4 +990,68 @@ mod tests {
         // A user with no keys → empty vec, no panic.
         assert!(xml::parse_access_key_metadata(&list_keys_xml(&[])).is_empty());
     }
+
+    fn leaked_error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+             <Message>{message}</Message></Error>\
+             <SecretAccessKey>CREATE-SECRET-DO-NOT-LEAK</SecretAccessKey>\
+             <AccessKeyId>AKIANEW</AccessKeyId>\
+             <Arn>LEAKED-ARN-DO-NOT-ECHO</Arn></ErrorResponse>"
+        )
+    }
+
+    #[tokio::test]
+    async fn create_http_404_does_not_mint_or_leak() {
+        // A missing user or denied create must not be treated as a minted key,
+        // even if the error body happens to contain key material.
+        let fake = FakeTransport::new(vec![
+            FakeTransport::ok(200, &list_keys_xml(&[("AKIAOLD", "Active", "2026-01-01T00:00:00Z")])),
+            FakeTransport::ok(
+                404,
+                &leaked_error_xml("NoSuchEntity", "The user with name svc-backups cannot be found."),
+            ),
+        ]);
+        let prov = Aws::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("NoSuchEntity"), "{msg}");
+        assert!(msg.contains("minting new IAM access key"), "{msg}");
+        assert!(!msg.contains("CREATE-SECRET-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("AKIANEW"), "{msg}");
+        assert!(!msg.contains("wJalrXUtnFEMI/EXAMPLEKEY"), "{msg}");
+
+        let seen = prov.transport.seen();
+        assert_eq!(seen.len(), 2, "list then create");
+        assert!(seen[0].body.contains("Action=ListAccessKeys"));
+        assert!(seen[1].body.contains("Action=CreateAccessKey"));
+        assert!(!seen.iter().any(|r| r.body.contains("Action=DeleteAccessKey")));
+        assert!(!seen.iter().any(|r| r.body.contains("CREATE-SECRET-DO-NOT-LEAK")));
+    }
+
+    #[tokio::test]
+    async fn verify_http_404_fails_closed_even_with_arn() {
+        // STS 404 must not count as a live key just because the body includes an Arn.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            404,
+            &leaked_error_xml("NoSuchEntity", "The security token included in the request is invalid."),
+        )]);
+        let prov = Aws::with_transport(fake);
+        let err = prov
+            .verify_key(&Credential::new("AKIANEW", "NEW-SECRET-DO-NOT-ECHO"))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("new IAM key failed verification"), "{msg}");
+        assert!(!msg.contains("NEW-SECRET-DO-NOT-ECHO"), "{msg}");
+        assert!(!msg.contains("LEAKED-ARN-DO-NOT-ECHO"), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, STS_ENDPOINT);
+        assert!(req.body.contains("Action=GetCallerIdentity"));
+        assert!(!req.body.contains("NEW-SECRET-DO-NOT-ECHO"));
+    }
 }

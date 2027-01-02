@@ -577,4 +577,69 @@ mod tests {
         let err = prov.revoke_key(&mgmt(), "tok").await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "got: {err}");
     }
+
+    #[tokio::test]
+    async fn create_http_404_fails_closed_without_leaking() {
+        // A 404 must not mint, even if the body looks successful and includes a token.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            404,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Account not found" }],
+                "result": {
+                    "id": "tok-new",
+                    "value": "RAW-CREATE-TOKEN-DO-NOT-LEAK",
+                    "name": "FROM-RESPONSE"
+                }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let err = prov.create_key(&mgmt(), "kw", None).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("Account not found"), "{msg}");
+        assert!(msg.contains("cloudflare create token"), "{msg}");
+        assert!(!msg.contains("RAW-CREATE-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("FROM-RESPONSE"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key("RAW-CREATE-TOKEN-DO-NOT-LEAK");
+        assert!(!msg.contains(&digest), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens"));
+        assert_eq!(req.bearer.as_deref(), Some("mgmt-token-value"));
+    }
+
+    #[tokio::test]
+    async fn verify_http_404_fails_closed_without_leaking() {
+        // A 404 must not count as an active token, even if the body says so.
+        let fake = FakeTransport::new(vec![FakeTransport::ok(
+            404,
+            json!({
+                "success": true,
+                "errors": [{ "code": 1000, "message": "Token not found" }],
+                "result": { "id": "tok", "status": "active", "value": "RAW-VERIFY-TOKEN-DO-NOT-LEAK" }
+            }),
+        )]);
+        let prov = Cloudflare::with_transport(fake);
+        let mut cred = Credential::new("tok", "s3-secret");
+        cred.extra.insert("account_id".into(), "acct-123".into());
+        cred.extra.insert("cf_token_value".into(), "RAW-VERIFY-TOKEN-DO-NOT-LEAK".into());
+
+        let err = prov.verify_key(&cred).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 404"), "{msg}");
+        assert!(msg.contains("Token not found"), "{msg}");
+        assert!(msg.contains("cloudflare verify token"), "{msg}");
+        assert!(!msg.contains("RAW-VERIFY-TOKEN-DO-NOT-LEAK"), "{msg}");
+        assert!(!msg.contains("mgmt-token-value"), "{msg}");
+        let digest = Cloudflare::<ReqwestTransport>::derive_secret_access_key("RAW-VERIFY-TOKEN-DO-NOT-LEAK");
+        assert!(!msg.contains(&digest), "{msg}");
+
+        let req = prov.transport.last();
+        assert_eq!(req.method, "GET");
+        assert!(req.url.ends_with("/accounts/acct-123/tokens/verify"));
+        assert_eq!(req.bearer.as_deref(), Some("RAW-VERIFY-TOKEN-DO-NOT-LEAK"));
+    }
 }
