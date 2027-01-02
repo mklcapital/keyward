@@ -73,3 +73,176 @@ pub fn load(path: &str) -> Result<Config> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
     toml::from_str(&s).context("parsing config TOML")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(raw: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyward.toml");
+        std::fs::write(&path, raw).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    fn assert_parse_fails_closed(raw: &str, field: &str) {
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains(field), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn datetime_float_and_inline_table_field_secret_fail_closed() {
+        // field_secret selects which 1Password field holds the live secret.
+        // A non-string value must fail closed rather than fall back to the default.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_secret = 1979-05-27T07:32:00Z
+"#,
+            "field_secret",
+        );
+
+        // Float errors can quote the invalid value; keep the secret marker
+        // on item, not on field_secret.
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_secret = 1.5
+"#;
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("field_secret"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+field_secret = { name = "applicationKey" }
+"#,
+            "field_secret",
+        );
+    }
+
+    #[test]
+    fn datetime_float_and_inline_table_mgmt_field_secret_fail_closed() {
+        // mgmt_field_secret selects the management credential's secret field.
+        // Loading a mistyped name could read or overwrite the wrong 1Password field.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_secret = 1979-05-27T07:32:00Z
+"#,
+            "mgmt_field_secret",
+        );
+
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_secret = 1.5
+"#;
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("mgmt_field_secret"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+mgmt_field_secret = { name = "applicationKey" }
+"#,
+            "mgmt_field_secret",
+        );
+    }
+
+    #[test]
+    fn datetime_float_and_inline_table_schedule_jitter_fail_closed() {
+        // A non-duration jitter must not load as "no jitter" or fire immediately.
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+[target.schedule]
+interval = "30d"
+jitter = 1979-05-27T07:32:00Z
+"#,
+            "jitter",
+        );
+
+        let raw = r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+[target.schedule]
+interval = "30d"
+jitter = 1.5
+"#;
+        let (_dir, path) = write_config(raw);
+        let err = load(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parsing config"), "{msg}");
+        assert!(msg.contains("jitter"), "{msg}");
+        assert!(!msg.contains("SECRET-ITEM-DO-NOT-ECHO"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        assert_parse_fails_closed(
+            r#"
+[[target]]
+name = "alpha"
+provider = "aws"
+vault = "Personal"
+item = "SECRET-ITEM-DO-NOT-ECHO"
+management_item = "mgmt"
+[target.schedule]
+interval = "30d"
+jitter = { hours = 36 }
+"#,
+            "jitter",
+        );
+    }
+}
